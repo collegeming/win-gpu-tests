@@ -4538,6 +4538,11 @@ static void run_msaa_case(const char* path, Gpu& g, int samples, bool draw, bool
     const float clear_color[4] = {1.0f, 0.0f, 1.0f, 1.0f};
     g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
     if (clear) g.context->ClearRenderTargetView(rtv.Get(), clear_color);
+    // Force the clear down to the GPU before the draw runs. Without this the clear
+    // stays deferred, and ResolveSubresource short-circuits it straight onto the
+    // destination (resolveImageClear), so the multisampled image is never actually
+    // cleared and the case proves nothing.
+    if (clear) g.context->Flush();
     D3D11_VIEWPORT vp{};
     vp.Width = static_cast<FLOAT>(kMsaaSize);
     vp.Height = static_cast<FLOAT>(kMsaaSize);
