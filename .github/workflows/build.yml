@@ -31,6 +31,7 @@ on:
       - 'fiveattr_invariant.vert'
       - 'test_vk_msaa.cpp'
       - 'test_vk_resolve.cpp'
+      - 'test_vk_msaa_layout.cpp'
       - 'msaa_diag.vert'
       - 'msaa_green.frag'
       - 'vs_noinv_spv.h'
@@ -477,6 +478,17 @@ jobs:
             vk_resolve_arm64.exe
             usage-vk-resolve.txt
             SHA256SUMS-vk-resolve.txt
+          if-no-files-found: error
+          retention-days: 30
+      - name: Build Vulkan msaa layout probe
+        shell: cmd
+        run: |
+          cl /nologo /EHsc /O2 /std:c++17 /I . test_vk_msaa_layout.cpp /Fe:vk_msaa_layout_arm64.exe
+          if errorlevel 1 exit /b 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vk-msaa-layout-arm64
+          path: vk_msaa_layout_arm64.exe
           if-no-files-found: error
           retention-days: 30
       - name: Build offscreen text glyph probe (D3D11+D2D/DirectWrite, GDI)
