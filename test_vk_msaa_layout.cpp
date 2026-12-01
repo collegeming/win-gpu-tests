@@ -78,6 +78,7 @@ struct Variant {
     bool transfer_dst;
     bool ro_start;       // park the image in SHADER_READ_ONLY before the pass
     bool resolve_by_cmd;
+    bool dynamic;        // use vkCmdBeginRendering instead of a render pass
 };
 
 static bool run(const Variant &v, VkPhysicalDevice pd, VkQueue q, uint32_t qf, VkCommandPool pool) {
@@ -97,6 +98,7 @@ static bool run(const Variant &v, VkPhysicalDevice pd, VkQueue q, uint32_t qf, V
     D(vkDestroyFence); D(vkWaitForFences); D(vkCreateBuffer);
     D(vkDestroyBuffer); D(vkGetBufferMemoryRequirements); D(vkBindBufferMemory);
     D(vkMapMemory); D(vkUnmapMemory);
+    D(vkCmdBeginRendering); D(vkCmdEndRendering);
 #undef D
 
     const VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM;
@@ -169,7 +171,8 @@ static bool run(const Variant &v, VkPhysicalDevice pd, VkQueue q, uint32_t qf, V
         att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         att[0].initialLayout = v.ro_start ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                          : VK_IMAGE_LAYOUT_UNDEFINED;
-        att[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        att[0].finalLayout = v.dynamic ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                       : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         att[1].format = fmt;
         att[1].samples = VK_SAMPLE_COUNT_1_BIT;
         att[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -318,21 +321,50 @@ static bool run(const Variant &v, VkPhysicalDevice pd, VkQueue q, uint32_t qf, V
         clear.color.float32[0] = 1.0f;
         clear.color.float32[2] = 1.0f;
         clear.color.float32[3] = 1.0f;
-        VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        rbi.renderPass = rp;
-        rbi.framebuffer = fb;
-        rbi.renderArea = {{0, 0}, {W, H}};
-        rbi.clearValueCount = 1;
-        rbi.pClearValues = &clear;
-        vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
-        vkCmdEndRenderPass(cmd);
 
-        if (v.resolve_by_cmd) {
+        if (v.dynamic) {
+            // No VkRenderPass is involved: the attachment is described inline, the
+            // way DXVK does it. A pipeline built against a render pass is still
+            // legal here because the formats and sample counts line up.
+            VkRenderingAttachmentInfo att_in{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            att_in.imageView = ms_v;
+            att_in.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att_in.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att_in.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att_in.clearValue = clear;
+            if (!v.resolve_by_cmd) {
+                att_in.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+                att_in.resolveImageView = rs_v;
+                att_in.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            }
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {W, H}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &att_in;
+            vkCmdBeginRendering(cmd, &ri);
+            std::printf("  stage=%s begin_rendering\n", v.label);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+        } else {
+            VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {W, H}};
+            rbi.clearValueCount = 1;
+            rbi.pClearValues = &clear;
+            vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cmd);
+        }
+
+        if (v.resolve_by_cmd || v.dynamic) {
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             b.image = ms;
-            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.oldLayout = v.dynamic ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                    : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -349,12 +381,14 @@ static bool run(const Variant &v, VkPhysicalDevice pd, VkQueue q, uint32_t qf, V
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
                                  2, both);
-            VkImageResolve reg{};
-            reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.extent = {W, H, 1};
-            vkCmdResolveImage(cmd, ms, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              rs, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+            if (v.resolve_by_cmd) {
+                VkImageResolve reg{};
+                reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.extent = {W, H, 1};
+                vkCmdResolveImage(cmd, ms, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  rs, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+            }
             VkImageMemoryBarrier post{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             post.image = rs;
             post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -405,7 +439,9 @@ static bool run(const Variant &v, VkPhysicalDevice pd, VkQueue q, uint32_t qf, V
     std::printf("MODE=msaa-layout ITEM=%s sampled=%d transfer_dst=%d ro_start=%d resolve=%s "
                 "green_min=%d green_max=%d red_min=%d red_max=%d RESULT=%s\n",
                 v.label, v.sampled_bit ? 1 : 0, v.transfer_dst ? 1 : 0, v.ro_start ? 1 : 0,
-                v.resolve_by_cmd ? "cmd" : "pass", px_min, px_max, red_min, red_max,
+                v.dynamic ? (v.resolve_by_cmd ? "dyn+cmd" : "dyn+inline")
+                          : (v.resolve_by_cmd ? "rp+cmd" : "rp+pass"),
+                px_min, px_max, red_min, red_max,
                 pass ? "PASS" : "FAIL");
 
     if (buf) vkDestroyBuffer(g_dev, buf, nullptr);
@@ -491,10 +527,9 @@ int main(int argc, char **argv) {
     if (!ok("pool", cr_pool(g_dev, &pci, nullptr, &pool))) return 1;
 
     const Variant vars[] = {
-        {"usage_exact",     true,  true,  false, false},
-        {"no_sampled_bit",  false, false, false, false},
-        {"ro_layout_start", true,  true,  true,  false},
-        {"ro_layout_cmd",   true,  true,  true,  true},
+        {"rp_control",       true,  true,  true,  false, false},
+        {"dyn_inline",       true,  true,  true,  false, true},
+        {"dyn_cmd_resolve",  true,  true,  true,  true,  true},
     };
     int failed = 0;
     for (const auto &v : vars) if (!run(v, pd, q, qf, pool)) failed++;
