@@ -17,7 +17,8 @@
 #include <cstdint>
 #include <vector>
 #include <windows.h>
-#include <vulkan/vulkan.h>
+// The CI tree ships the core header only; the umbrella header is not present.
+#include "third_party/vulkan/include/vulkan/vulkan_core.h"
 
 #include "msaa_diag_vert_spirv.h"
 #include "msaa_green_frag_spirv.h"
