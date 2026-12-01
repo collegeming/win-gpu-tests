@@ -31,6 +31,8 @@ static const uint32_t *spirv_words(const unsigned char *bytes) {
 #define H 64
 
 static PFN_vkGetInstanceProcAddr g_gipa = nullptr;
+// Instance-level lookups need the instance, not the physical device handle.
+static VkInstance g_inst = VK_NULL_HANDLE;
 
 // Direct ICD dispatch: the entry point is keyed on the dispatchable handle,
 // so device-level lookups pass the device reformulated as VkInstance.
@@ -59,7 +61,7 @@ static bool ok(const char *what, VkResult r) {
 
 static uint32_t find_mem_type(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags want) {
     VkPhysicalDeviceMemoryProperties mp{};
-    auto fn = (PFN_vkGetPhysicalDeviceMemoryProperties)g_gipa((VkInstance)pd, "vkGetPhysicalDeviceMemoryProperties");
+    auto fn = (PFN_vkGetPhysicalDeviceMemoryProperties)g_gipa(g_inst, "vkGetPhysicalDeviceMemoryProperties");
     fn(pd, &mp);
     for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
         if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
@@ -510,6 +512,7 @@ int main(int argc, char **argv) {
     }
     VkInstance inst = VK_NULL_HANDLE;
     if (!ok("create_instance", create_instance(&ici, nullptr, &inst))) return 1;
+    g_inst = inst;
 
     LOAD_INS(vkEnumeratePhysicalDevices);
     LOAD_INS(vkGetPhysicalDeviceQueueFamilyProperties);
