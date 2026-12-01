@@ -24,7 +24,7 @@
 #include <cstdint>
 #include <vector>
 #include <windows.h>
-#include "third_party/vulkan/include/vulkan/vulkan_core.h"
+#include <vulkan/vulkan_core.h>
 
 #include "msaa_diag_vert_spirv.h"
 #include "msaa_green_frag_spirv.h"
