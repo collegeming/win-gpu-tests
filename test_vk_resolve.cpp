@@ -34,9 +34,14 @@ static PFN_vkGetInstanceProcAddr g_gipa = nullptr;
 // Instance-level lookups need the instance, not the physical device handle.
 static VkInstance g_inst = VK_NULL_HANDLE;
 
-// Direct ICD dispatch: the entry point is keyed on the dispatchable handle,
-// so device-level lookups pass the device reformulated as VkInstance.
-static inline VkInstance icd_handle(VkDevice d) { return (VkInstance)d; }
+// Device-level commands are only reachable through vkGetDeviceProcAddr; the ICD
+// entry point dereferences its first argument as an instance, so handing it a
+// device faults inside the driver.
+static VkDevice g_resolve_dev = VK_NULL_HANDLE;
+static PFN_vkGetDeviceProcAddr g_gdpa = nullptr;
+static inline PFN_vkVoidFunction dev_proc(const char *name) {
+    return g_gdpa ? g_gdpa(g_resolve_dev, name) : nullptr;
+}
 
 static const char *vkres(VkResult r) {
     switch (r) {
@@ -51,7 +56,7 @@ static const char *vkres(VkResult r) {
 }
 
 #define LOAD_INS(name)  PFN_##name name = (PFN_##name)g_gipa(inst, #name)
-#define LOAD_DEV(name)  PFN_##name name = (PFN_##name)g_gipa(icd_handle(dev), #name)
+#define LOAD_DEV(name)  PFN_##name name = (PFN_##name)dev_proc(#name)
 
 static bool ok(const char *what, VkResult r) {
     if (r == VK_SUCCESS) return true;
@@ -566,6 +571,8 @@ int main(int argc, char **argv) {
     VkDevice dev = VK_NULL_HANDLE;
     if (!ok("create_device", create_device(pd, &dci, nullptr, &dev))) return 1;
 
+    g_resolve_dev = dev;
+    g_gdpa = (PFN_vkGetDeviceProcAddr)g_gipa(inst, "vkGetDeviceProcAddr");
     LOAD_DEV(vkGetDeviceQueue);
     LOAD_DEV(vkCreateCommandPool);
     VkQueue queue = VK_NULL_HANDLE;
