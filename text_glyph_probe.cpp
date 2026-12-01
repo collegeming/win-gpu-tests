@@ -9689,6 +9689,784 @@ int run_int_attribs(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// srv-offset: a shader resource view whose first element is not element 0.
+//
+// Every earlier mode created its views at FirstElement 0 of a whole resource,
+// so a driver could hand the shader the resource base and never translate a
+// view-relative index without any probe noticing. D2D's glyph path does not
+// stay at the base: the mask fetch is Load(int3(x,y,0)) into a large atlas, and
+// a run of run data can be a Buffer view into the middle of a bigger upload.
+//
+// Three shapes are measured, each with its own draw and its own exact readback:
+//   buffer FirstElement    a Buffer<uint> view that starts at element 7, so
+//                          shader Load(0) must answer 1007, not 1000
+//   MostDetailedMip        a Texture2D<uint> view whose mip 0 is mip 2 of the
+//                          resource, so a Load must answer 300, not 100
+//   atlas sub-rect         no view offset at all; the sub-range is only the
+//                          Load coordinate, which is what the atlas really does
+//                          (control: two fetches in one draw, inside the rect
+//                          and outside it, so a dropped draw cannot pass)
+//
+// The values land in an R32_UINT target so the comparison is bit exact; a UNORM
+// colour target would round and could hide an off-by-one.
+// ---------------------------------------------------------------------------
+
+constexpr int kSrvSize = 64;
+constexpr UINT kSrvWords = 256;    // R32_UINT elements in the offset buffer
+constexpr UINT kSrvFirst = 7;      // FirstElement of the offset view
+constexpr UINT kSrvCount = 200;    // NumElements of the offset view
+constexpr UINT kSrvBase = 1000;    // texel[i] = kSrvBase + i
+constexpr int kSrvAtlasSize = 64;  // side of the control atlas
+constexpr UINT kSrvAtlasIn = 777;  // value inside the atlas sub-rect
+
+// The fullscreen quad is the same six-vertex SV_VertexID shape every geometry
+// mode in this file uses: no input layout, no vertex buffer, culling off.
+const char* kSrvVs =
+    "struct VSOut { float4 pos : SV_POSITION; };\n"
+    "VSOut main(uint id : SV_VertexID) {\n"
+    "    float2 p = float2(float((id << 1) & 2u), float(id & 2u));\n"
+    "    VSOut o;\n"
+    "    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+// Buffer<uint> fetched at a literal index. The index is the only difference
+// between the no-offset control and the offset case, so the source is built per
+// case instead of being written out twice.
+std::string srv_buffer_ps(UINT index) {
+    std::string s = "Buffer<uint> gBuf : register(t0);\n";
+    s += "uint4 main() : SV_Target {\n";
+    s += "    return uint4(gBuf.Load(" + std::to_string(index) + "u), 0u, 0u, 0u);\n";
+    s += "}\n";
+    return s;
+}
+
+// Mip 0 of the *view*, which is mip 2 of the resource once MostDetailedMip
+// reaches the shader. A view that ignored it would answer 100.
+const char* kSrvPsMip =
+    "Texture2D<uint> gTex : register(t0);\n"
+    "uint4 main() : SV_Target {\n"
+    "    return uint4(gTex.Load(int3(0, 0, 0)), 0u, 0u, 0u);\n"
+    "}\n";
+
+// The atlas shape: no view offset, the sub-range is only the coordinate, which
+// is what a glyph atlas really does. Two fetches, two draws: an R32_UINT target
+// keeps .x only, so two values cannot ride in one pixel. The outside fetch adds
+// the tag so that "0" can never be a dropped draw, and a view that ignored the
+// sub-rectangle answers tag + inside instead.
+constexpr UINT kSrvAtlasTag = 1000;
+
+std::string srv_atlas_ps(UINT x, UINT y) {
+    std::string s = "Texture2D<uint> gTex : register(t0);\n";
+    s += "uint4 main() : SV_Target {\n";
+    s += "    return uint4(gTex.Load(int3(" + std::to_string(x) + ", " + std::to_string(y) +
+         ", 0)) + " + std::to_string(kSrvAtlasTag) + "u, 0u, 0u, 0u);\n";
+    s += "}\n";
+    return s;
+}
+
+// Expected-value judge for a single uint channel.
+//
+// alt1/alt2 name the two wrong answers worth naming, so the log carries the
+// verdict instead of leaving the reader to subtract offsets. A case whose
+// readback equals the value a dropped view offset would produce reports that
+// specific reason; anything else is a plain value_mismatch.
+struct UintExpect {
+    unsigned want = 0;
+    unsigned alt1 = 0;
+    const char* alt1_reason = nullptr;
+    unsigned alt2 = 0;
+    const char* alt2_reason = nullptr;
+};
+
+void srv_report_uint(const char* mode, const char* item, const char* extra, const SmallRead& r,
+                     int size, const UintExpect& e) {
+    unsigned lo = 0xFFFFFFFFu;
+    unsigned hi = 0;
+    int bad = 0;
+    for (int y = 0; y < size; ++y) {
+        const uint8_t* row = r.bytes.data() + static_cast<size_t>(y) * r.pitch;
+        for (int x = 0; x < size; ++x) {
+            const uint8_t* p = row + static_cast<size_t>(x) * 4;
+            const unsigned v = static_cast<unsigned>(p[0]) |
+                               (static_cast<unsigned>(p[1]) << 8) |
+                               (static_cast<unsigned>(p[2]) << 16) |
+                               (static_cast<unsigned>(p[3]) << 24);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            if (v != e.want) ++bad;
+        }
+    }
+    const char* reason = bad ? "value_mismatch" : "ok";
+    const bool uniform = lo == hi;
+    if (bad && uniform && e.alt1_reason && lo == e.alt1) reason = e.alt1_reason;
+    if (bad && uniform && e.alt2_reason && lo == e.alt2) reason = e.alt2_reason;
+    out("MODE=%s ITEM=%s%s RESULT=%s texels=%d mismatches=%d expected_uint=0x%08x"
+        " actual_min_uint=0x%08x actual_max_uint=0x%08x reason=%s\n", mode, item, extra,
+        bad ? "FAIL" : "PASS", size * size, bad, e.want, lo, hi, reason);
+    if (bad) ++g_failures;
+}
+
+int run_srv_offset(bool warp, bool debug_layer) {
+    const char* path = "srv-offset";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "srv_vs", kSrvVs, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    ComPtr<ID3D11VertexShader> vs;
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                          vs_blob->GetBufferSize(), nullptr,
+                                          vs.GetAddressOf());
+        out("MODE=%s stage=create_vs hr=0x%08lx\n", path, static_cast<unsigned long>(hr));
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=vs_setup_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_R32_UINT, kSrvSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    out("MODE=%s stage=create_rtv fmt=R32_UINT size=%d hr=0x%08lx\n", path, kSrvSize,
+        static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    // --- resource 1: 256 x R32_UINT, texel[i] = 1000 + i -------------------
+    std::vector<uint32_t> words(kSrvWords);
+    for (UINT i = 0; i < kSrvWords; ++i) words[i] = kSrvBase + i;
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = static_cast<UINT>(words.size() * sizeof(uint32_t));
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA buf_init{};
+    buf_init.pSysMem = words.data();
+    ComPtr<ID3D11Buffer> buf;
+    hr = g.device->CreateBuffer(&bd, &buf_init, buf.GetAddressOf());
+    out("MODE=%s stage=create_offset_buffer bytes=%u elements=%u texel0=%u texel255=%u"
+        " hr=0x%08lx\n", path, bd.ByteWidth, kSrvWords, words[0], words[kSrvWords - 1],
+        static_cast<unsigned long>(hr));
+
+    ComPtr<ID3D11ShaderResourceView> srv_all, srv_off;
+    if (SUCCEEDED(hr)) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32_UINT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.FirstElement = 0;
+        sd.Buffer.NumElements = kSrvWords;
+        hr = g.device->CreateShaderResourceView(buf.Get(), &sd, srv_all.GetAddressOf());
+        out("MODE=%s stage=create_srv view=buffer first_element=0 num_elements=%u"
+            " hr=0x%08lx\n", path, kSrvWords, static_cast<unsigned long>(hr));
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32_UINT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.FirstElement = kSrvFirst;
+        sd.Buffer.NumElements = kSrvCount;
+        hr = g.device->CreateShaderResourceView(buf.Get(), &sd, srv_off.GetAddressOf());
+        out("MODE=%s stage=create_srv view=buffer first_element=%u num_elements=%u"
+            " first_texel=%u hr=0x%08lx\n", path, kSrvFirst, kSrvCount, words[kSrvFirst],
+            static_cast<unsigned long>(hr));
+    }
+
+    // --- resource 2: 4x4 R32_UINT, three mips, mip n holds 100*(n+1) ------
+    uint32_t mip0[16], mip1[4], mip2[1];
+    for (int i = 0; i < 16; ++i) mip0[i] = 100;
+    for (int i = 0; i < 4; ++i) mip1[i] = 200;
+    mip2[0] = 300;
+    ComPtr<ID3D11Texture2D> mip_tex;
+    ComPtr<ID3D11ShaderResourceView> srv_mip;
+    if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 4;
+        td.Height = 4;
+        td.MipLevels = 3;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_UINT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA mips[3] = {};
+        mips[0].pSysMem = mip0;
+        mips[0].SysMemPitch = 4 * 4;
+        mips[1].pSysMem = mip1;
+        mips[1].SysMemPitch = 2 * 4;
+        mips[2].pSysMem = mip2;
+        mips[2].SysMemPitch = 1 * 4;
+        hr = g.device->CreateTexture2D(&td, mips, mip_tex.GetAddressOf());
+        out("MODE=%s stage=create_mip_texture size=4x4 mips=3 fmt=R32_UINT"
+            " mip_values=100,200,300 hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32_UINT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = 2;
+        sd.Texture2D.MipLevels = 1;
+        hr = g.device->CreateShaderResourceView(mip_tex.Get(), &sd, srv_mip.GetAddressOf());
+        out("MODE=%s stage=create_srv view=texture2d most_detailed_mip=2 mip_levels=1"
+            " hr=0x%08lx\n", path, static_cast<unsigned long>(hr));
+    }
+
+    // --- resource 3: 64x64 R32_UINT atlas, only (16,16)-(47,47) is non-zero -
+    std::vector<uint32_t> atlas(static_cast<size_t>(kSrvAtlasSize) * kSrvAtlasSize, 0);
+    for (int y = 16; y < 48; ++y) {
+        for (int x = 16; x < 48; ++x) {
+            atlas[static_cast<size_t>(y) * kSrvAtlasSize + x] = kSrvAtlasIn;
+        }
+    }
+    ComPtr<ID3D11Texture2D> atlas_tex;
+    ComPtr<ID3D11ShaderResourceView> srv_atlas;
+    if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = kSrvAtlasSize;
+        td.Height = kSrvAtlasSize;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_UINT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{};
+        init.pSysMem = atlas.data();
+        init.SysMemPitch = kSrvAtlasSize * 4;
+        hr = g.device->CreateTexture2D(&td, &init, atlas_tex.GetAddressOf());
+        out("MODE=%s stage=create_atlas size=%dx%d rect=16,16,47,47 inside_value=%u"
+            " hr=0x%08lx\n", path, kSrvAtlasSize, kSrvAtlasSize, kSrvAtlasIn,
+            static_cast<unsigned long>(hr));
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32_UINT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        hr = g.device->CreateShaderResourceView(atlas_tex.Get(), &sd,
+                                                srv_atlas.GetAddressOf());
+        out("MODE=%s stage=create_srv view=atlas most_detailed_mip=0 mip_levels=1"
+            " hr=0x%08lx\n", path, static_cast<unsigned long>(hr));
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=resource_setup_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    int items = 0;
+    int failed = 0;
+    const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // Compiles the PS, draws one fullscreen quad with `srv` bound at t0 and
+    // hands the readback to `judge`. Every case clears the target first, so the
+    // target state at the draw is always known.
+    auto run_case = [&](const char* item, const char* ps_src, ID3D11ShaderResourceView* srv,
+                        const char* extra, const UintExpect& e) {
+        ++items;
+        if (!small_pipeline(path, g, kSrvSize, vs.Get())) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=pipeline_failed\n", path, item);
+            return;
+        }
+        ComPtr<ID3DBlob> ps_blob;
+        const char* ps_used = nullptr;
+        HRESULT ps_hr = a8_compile(path, item, ps_src, "ps_5_0", "ps_4_0",
+                                   ps_blob.GetAddressOf(), &ps_used);
+        if (SUCCEEDED(ps_hr)) {
+            ComPtr<ID3D11PixelShader> ps;
+            ps_hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                               ps_blob->GetBufferSize(), nullptr,
+                                               ps.GetAddressOf());
+            if (SUCCEEDED(ps_hr)) {
+                g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+                g.context->ClearRenderTargetView(rtv.Get(), clear);
+                g.context->PSSetShader(ps.Get(), nullptr, 0);
+                g.context->PSSetShaderResources(0, 1, &srv);
+                g.context->Draw(6, 0);
+                ID3D11ShaderResourceView* none = nullptr;
+                g.context->PSSetShaderResources(0, 1, &none);
+                g.context->OMSetRenderTargets(0, nullptr, nullptr);
+                g.context->Flush();
+            }
+        }
+        if (FAILED(ps_hr)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=ps_setup_failed hr=0x%08lx\n", path,
+                item, static_cast<unsigned long>(ps_hr));
+            return;
+        }
+        const SmallRead back =
+            small_read(path, g.context.Get(), tex.Get(), staging.Get(), kSrvSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        const int before = g_failures;
+        srv_report_uint(path, item, extra, back, kSrvSize, e);
+        if (g_failures != before) ++failed;
+    };
+
+    // control: the same buffer with no view offset. If this fails the upload is
+    // broken and neither offset item means anything.
+    {
+        const std::string src = srv_buffer_ps(0);
+        UintExpect e;
+        e.want = kSrvBase;
+        run_case("buffer_load0_no_offset", src.c_str(), srv_all.Get(),
+                 " view=whole first_element=0 num_elements=256 load_index=0", e);
+    }
+    // The offset view: Load(0) must answer element 7 of the buffer.
+    {
+        const std::string src = srv_buffer_ps(0);
+        char extra[260];
+        _snprintf_s(extra, sizeof(extra), _TRUNCATE,
+                    " view=buffer first_element=%u num_elements=%u load_index=0"
+                    " ignored_value=%u", kSrvFirst, kSrvCount, kSrvBase);
+        UintExpect e;
+        e.want = kSrvBase + kSrvFirst;
+        e.alt1 = kSrvBase;
+        e.alt1_reason = "srv_element_offset_ignored";
+        run_case("buffer_load0_offset", src.c_str(), srv_off.Get(), extra, e);
+    }
+    {
+        const std::string src = srv_buffer_ps(3);
+        char extra[260];
+        _snprintf_s(extra, sizeof(extra), _TRUNCATE,
+                    " view=buffer first_element=%u num_elements=%u load_index=3"
+                    " ignored_value=%u", kSrvFirst, kSrvCount, kSrvBase + 3);
+        UintExpect e;
+        e.want = kSrvBase + kSrvFirst + 3;
+        e.alt1 = kSrvBase + 3;
+        e.alt1_reason = "srv_element_offset_ignored";
+        run_case("buffer_load3_offset", src.c_str(), srv_off.Get(), extra, e);
+    }
+    {
+        UintExpect e;
+        e.want = 300;
+        e.alt1 = 100;
+        e.alt1_reason = "srv_texture_mip_offset_ignored";
+        run_case("texture_mip2_load", kSrvPsMip, srv_mip.Get(),
+                 " view=texture2d most_detailed_mip=2 mip_levels=1 load_mip=0"
+                 " ignored_value=100", e);
+    }
+
+    // --- the atlas control: two draws, one per side of the sub-rect --------
+    {
+        const std::string in_src = srv_atlas_ps(32, 32);
+        UintExpect e;
+        e.want = kSrvAtlasTag + kSrvAtlasIn;
+        e.alt1 = kSrvAtlasTag;
+        e.alt1_reason = "atlas_draw_dropped";
+        run_case("atlas_subrect_inside", in_src.c_str(), srv_atlas.Get(),
+                 " view=atlas most_detailed_mip=0 load=int3(32,32,0) rect=16,16,47,47"
+                 " tag=1000 ignored_value=1000",
+                 e);
+    }
+    {
+        const std::string out_src = srv_atlas_ps(4, 4);
+        UintExpect e;
+        e.want = kSrvAtlasTag;
+        e.alt1 = kSrvAtlasTag + kSrvAtlasIn;
+        e.alt1_reason = "atlas_subrect_ignored";
+        run_case("atlas_subrect_outside", out_src.c_str(), srv_atlas.Get(),
+                 " view=atlas most_detailed_mip=0 load=int3(4,4,0) rect=16,16,47,47"
+                 " tag=1000 ignored_value=1777",
+                 e);
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d driver=%s\n", path, items, failed,
+        warp ? "warp" : "hardware");
+    return failed ? 2 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// cb-offset: constant-buffer binding at a non-zero FirstConstant.
+//
+// VSSetConstantBuffers1 binds a window into a bigger constant buffer, and the
+// shader's cb0[0] is then the constant at FirstConstant. D2D's glyph shader
+// takes its run data from exactly such a window. No earlier mode ever bound a
+// constant buffer anywhere but 0, so a driver that dropped the window looked
+// identical to a correct one.
+//
+// Two things the API contract forces, both of which shape this mode:
+//   * FirstConstant and NumConstants must each be a multiple of 16, and
+//     NumConstants must be in [0..4096]. A call with 8 and 4 is dropped by the
+//     runtime before it reaches the driver, which would measure nothing, so the
+//     window here is 16/16. The values are still told apart by slot: slot 0
+//     reads 16 (not 0) once the window is honoured.
+//   * An access outside [FirstConstant, FirstConstant+NumConstants) reads 0.
+//     cb_num_constants_bound samples slot 20, outside a 16-wide window: 0 means
+//     the window was enforced, 36 means only FirstConstant was applied and the
+//     whole tail was still visible, 20 means neither was.
+//
+// The constants are filled with cb[i] = float4(i, i+0.25, i+0.5, i+0.75), so
+// every slot carries its own index in .x and the correct answer is known
+// without reading the shader. The VS forwards a literal slot as a varying and
+// the PS writes it to an R32_UINT target, so the readback names the slot the VS
+// actually read.
+//
+// The PS declares float4 pos : SV_POSITION before the varying on purpose: with
+// the varying first it lands in v0 while the VS writes o1 and the item measures
+// a register mismatch instead of the constant.
+// ---------------------------------------------------------------------------
+
+constexpr int kCbSize = 64;        // side of the 64x64 readback target
+constexpr UINT kCbConstants = 64;  // float4 slots in the buffer (1024 bytes)
+constexpr UINT kCbFirst = 16;      // FirstConstant: multiple of 16
+constexpr UINT kCbCount = 16;      // NumConstants: multiple of 16
+
+const char* kCbPsValue =
+    "struct PSIn { float4 pos : SV_POSITION; float4 v : TEXCOORD0; };\n"
+    "uint4 main(PSIn i) : SV_Target {\n"
+    "    float f = i.v.x;\n"
+    "    uint u = 0xFFFFFFFFu;\n"
+    "    if (f >= 0.0 && f <= 4095.0) u = (uint)(f + 0.5);\n"
+    "    return uint4(u, 0u, 0u, 0u);\n"
+    "}\n";
+
+const char* kCbPsWhite =
+    "float4 main(float4 pos : SV_POSITION) : SV_Target {\n"
+    "    return float4(1.0, 1.0, 1.0, 1.0);\n"
+    "}\n";
+
+// The slot is the only difference between the value cases, so the VS source is
+// built per case. A literal index is deliberate: the compiler folds it into the
+// constant load offset, which is the shape the glyph shader uses.
+std::string cbv_value_vs(UINT index) {
+    std::string s = "cbuffer Args : register(b0) { float4 c[64]; };\n";
+    s += "struct VSOut { float4 pos : SV_POSITION; float4 v : TEXCOORD0; };\n";
+    s += "VSOut main(uint id : SV_VertexID) {\n";
+    s += "    float2 p = float2(float((id << 1) & 2u), float(id & 2u));\n";
+    s += "    VSOut o;\n";
+    s += "    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);\n";
+    s += "    o.v = c[" + std::to_string(index) + "];\n";
+    s += "    return o;\n";
+    s += "}\n";
+    return s;
+}
+
+// The geometry control: cb0[0] is a translation and cb0[1] a scale, the way a
+// glyph VS places its quad. With cb[0].x = 0 and cb[1].x = 1 the quad covers
+// pixels 16..48 of a 64-wide target, so white at x=20 and clear at x=54 proves
+// both slots were fetched from the positions they were written to; a constant
+// buffer that never reached the VS would collapse the quad to zero width and
+// leave no ink at all.
+// The vertex order is the same (id<<1)&2 quad the rest of this file draws: six
+// vertices whose two triangles are both non-degenerate.
+const char* kCbGeomVs =
+    "cbuffer Args : register(b0) { float4 c[64]; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; };\n"
+    "VSOut main(uint id : SV_VertexID) {\n"
+    "    float2 q = float2(float((id << 1) & 2u), float(id & 2u));\n"
+    "    float x = q.x - 1.0;\n"
+    "    float y = 1.0 - q.y;\n"
+    "    VSOut o;\n"
+    "    o.pos = float4(x * 0.5 * c[1].x + c[0].x, y, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+// Geometry judge: one sample inside the expected coverage, one outside it. Both
+// are on the target's centre row, far from the covered/clear edge at x=32.
+void cb_report_geometry(const char* path, const char* item, const SmallRead& back, int inside_x,
+                        int outside_x, int y) {
+    const size_t in_off =
+        static_cast<size_t>(y) * back.pitch + static_cast<size_t>(inside_x) * 4;
+    const size_t out_off =
+        static_cast<size_t>(y) * back.pitch + static_cast<size_t>(outside_x) * 4;
+    const int in_bgr[3] = {back.bytes[in_off + 0], back.bytes[in_off + 1],
+                           back.bytes[in_off + 2]};
+    const int out_bgr[3] = {back.bytes[out_off + 0], back.bytes[out_off + 1],
+                            back.bytes[out_off + 2]};
+    const int in_luma = (in_bgr[0] + in_bgr[1] + in_bgr[2]) / 3;
+    const int out_luma = (out_bgr[0] + out_bgr[1] + out_bgr[2]) / 3;
+    const bool inside_ok = in_luma >= 200;
+    const bool outside_ok = out_luma <= 55;
+    const bool ok = inside_ok && outside_ok;
+    const char* reason =
+        ok ? "ok" : (!inside_ok ? "expected_ink_but_missing" : "unexpected_ink");
+    out("MODE=%s ITEM=%s RESULT=%s inside_x=%d inside_bgr=%d,%d,%d outside_x=%d"
+        " outside_bgr=%d,%d,%d y=%d reason=%s\n", path, item, ok ? "PASS" : "FAIL", inside_x,
+        in_bgr[0], in_bgr[1], in_bgr[2], outside_x, out_bgr[0], out_bgr[1], out_bgr[2], y,
+        reason);
+    if (!ok) ++g_failures;
+}
+
+int run_cb_offset(bool warp, bool debug_layer) {
+    const char* path = "cb-offset";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    // VSSetConstantBuffers1 lives on ID3D11DeviceContext1 and needs the 11.1
+    // runtime interface, which is present on Windows 8 and later regardless of
+    // the device feature level. If the query fails the offset items are SKIP,
+    // not PASS: a case that could not run is never counted as a success.
+    ComPtr<ID3D11DeviceContext1> ctx1;
+    const HRESULT hr_ctx1 = g.context.As(&ctx1);
+    out("MODE=%s stage=query_context1 hr=0x%08lx available=%d feature_level=%s\n", path,
+        static_cast<unsigned long>(hr_ctx1), SUCCEEDED(hr_ctx1) ? 1 : 0, fl_name(g.fl));
+
+    std::vector<float> cbuf(static_cast<size_t>(kCbConstants) * 4);
+    for (UINT i = 0; i < kCbConstants; ++i) {
+        cbuf[i * 4 + 0] = static_cast<float>(i);
+        cbuf[i * 4 + 1] = static_cast<float>(i) + 0.25f;
+        cbuf[i * 4 + 2] = static_cast<float>(i) + 0.5f;
+        cbuf[i * 4 + 3] = static_cast<float>(i) + 0.75f;
+    }
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = static_cast<UINT>(cbuf.size() * sizeof(float));
+    cbd.Usage = D3D11_USAGE_IMMUTABLE;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA cb_init{};
+    cb_init.pSysMem = cbuf.data();
+    ComPtr<ID3D11Buffer> cb;
+    HRESULT hr = g.device->CreateBuffer(&cbd, &cb_init, cb.GetAddressOf());
+    out("MODE=%s stage=create_constant_buffer bytes=%u constants=%u c0x=%.2f c16x=%.2f"
+        " c20x=%.2f c36x=%.2f hr=0x%08lx\n", path, cbd.ByteWidth, kCbConstants,
+        static_cast<double>(cbuf[0]), static_cast<double>(cbuf[64]),
+        static_cast<double>(cbuf[80]), static_cast<double>(cbuf[144]),
+        static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=constant_buffer_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> geom_tex, geom_staging, val_tex, val_staging;
+    ComPtr<ID3D11RenderTargetView> geom_rtv, val_rtv;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kCbSize,
+                       D3D11_BIND_RENDER_TARGET, geom_tex, geom_staging) ||
+        !small_texture(path, g.device.Get(), DXGI_FORMAT_R32_UINT, kCbSize,
+                       D3D11_BIND_RENDER_TARGET, val_tex, val_staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    hr = g.device->CreateRenderTargetView(geom_tex.Get(), nullptr, geom_rtv.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateRenderTargetView(val_tex.Get(), nullptr, val_rtv.GetAddressOf());
+    out("MODE=%s stage=create_rtv formats=BGRA8,R32_UINT size=%d hr=0x%08lx\n", path,
+        kCbSize, static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    int items = 0;
+    int failed = 0;
+
+    // The slot is cleared to NULL before every bind, so a previous case's window
+    // can never be mistaken for this one's. VSSetConstantBuffers1 returns void:
+    // a dropped call leaves no HRESULT anywhere, which is why the readback is
+    // the only evidence these items accept.
+    auto bind_cb = [&](bool windowed) -> bool {
+        ID3D11Buffer* null_cb = nullptr;
+        g.context->VSSetConstantBuffers(0, 1, &null_cb);
+        ID3D11Buffer* cb_ptr = cb.Get();
+        if (!windowed) {
+            g.context->VSSetConstantBuffers(0, 1, &cb_ptr);
+            return true;
+        }
+        if (!ctx1) return false;
+        const UINT first = kCbFirst;
+        const UINT count = kCbCount;
+        ctx1->VSSetConstantBuffers1(0, 1, &cb_ptr, &first, &count);
+        return true;
+    };
+
+    auto run_value_case = [&](const char* item, UINT shader_slot, const UintExpect& e,
+                              const char* extra, bool windowed) {
+        ++items;
+        const std::string src = cbv_value_vs(shader_slot);
+        ComPtr<ID3DBlob> vs_blob, ps_blob;
+        const char* used = nullptr;
+        HRESULT h = a8_compile(path, item, src.c_str(), "vs_5_0", "vs_4_0",
+                              vs_blob.GetAddressOf(), &used);
+        ComPtr<ID3D11VertexShader> vs;
+        if (SUCCEEDED(h))
+            h = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                             vs_blob->GetBufferSize(), nullptr,
+                                             vs.GetAddressOf());
+        ComPtr<ID3D11PixelShader> ps;
+        if (SUCCEEDED(h))
+            h = a8_compile(path, item, kCbPsValue, "ps_5_0", "ps_4_0",
+                           ps_blob.GetAddressOf(), &used);
+        if (SUCCEEDED(h))
+            h = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                            ps_blob->GetBufferSize(), nullptr,
+                                            ps.GetAddressOf());
+        if (FAILED(h) || !small_pipeline(path, g, kCbSize, vs.Get())) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=shader_setup_failed hr=0x%08lx\n", path,
+                item, static_cast<unsigned long>(h));
+            return;
+        }
+        if (!bind_cb(windowed)) {
+            out("MODE=%s ITEM=%s RESULT=SKIP reason=context1_unavailable\n", path, item);
+            return;
+        }
+        const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        g.context->OMSetRenderTargets(1, val_rtv.GetAddressOf(), nullptr);
+        g.context->ClearRenderTargetView(val_rtv.Get(), clear);
+        g.context->PSSetShader(ps.Get(), nullptr, 0);
+        g.context->Draw(6, 0);
+        ID3D11Buffer* null_cb = nullptr;
+        g.context->VSSetConstantBuffers(0, 1, &null_cb);
+        g.context->OMSetRenderTargets(0, nullptr, nullptr);
+        g.context->Flush();
+        const SmallRead back =
+            small_read(path, g.context.Get(), val_tex.Get(), val_staging.Get(), kCbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        const int before = g_failures;
+        srv_report_uint(path, item, extra, back, kCbSize, e);
+        if (g_failures != before) ++failed;
+    };
+
+    // --- control 1: whole buffer, geometry placed by cb0[0] and cb0[1] -----
+    {
+        ++items;
+        ComPtr<ID3DBlob> vs_blob, ps_blob;
+        const char* used = nullptr;
+        HRESULT h = a8_compile(path, "cb_full_geometry", kCbGeomVs, "vs_5_0", "vs_4_0",
+                              vs_blob.GetAddressOf(), &used);
+        ComPtr<ID3D11VertexShader> vs;
+        if (SUCCEEDED(h))
+            h = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                             vs_blob->GetBufferSize(), nullptr,
+                                             vs.GetAddressOf());
+        ComPtr<ID3D11PixelShader> ps;
+        if (SUCCEEDED(h))
+            h = a8_compile(path, "cb_full_geometry", kCbPsWhite, "ps_5_0", "ps_4_0",
+                           ps_blob.GetAddressOf(), &used);
+        if (SUCCEEDED(h))
+            h = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                            ps_blob->GetBufferSize(), nullptr,
+                                            ps.GetAddressOf());
+        if (FAILED(h) || !small_pipeline(path, g, kCbSize, vs.Get())) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=cb_full_geometry RESULT=FAIL reason=shader_setup_failed"
+                " hr=0x%08lx\n", path, static_cast<unsigned long>(h));
+        } else {
+            bind_cb(false);
+            const float black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            g.context->OMSetRenderTargets(1, geom_rtv.GetAddressOf(), nullptr);
+            g.context->ClearRenderTargetView(geom_rtv.Get(), black);
+            g.context->PSSetShader(ps.Get(), nullptr, 0);
+            g.context->Draw(6, 0);
+            ID3D11Buffer* null_cb = nullptr;
+            g.context->VSSetConstantBuffers(0, 1, &null_cb);
+            g.context->OMSetRenderTargets(0, nullptr, nullptr);
+            g.context->Flush();
+            const SmallRead back = small_read(path, g.context.Get(), geom_tex.Get(),
+                                              geom_staging.Get(), kCbSize, 4);
+            if (!back.ok) {
+                ++failed;
+                ++g_failures;
+                out("MODE=%s ITEM=cb_full_geometry RESULT=FAIL reason=map_read_failed\n",
+                    path);
+            } else {
+                const int before = g_failures;
+                cb_report_geometry(path, "cb_full_geometry", back, 20, 54, kCbSize / 2);
+                if (g_failures != before) ++failed;
+            }
+        }
+    }
+
+    // --- control 2: whole buffer, exact value out of cb0[2] ---------------
+    {
+        UintExpect e;
+        e.want = 2;
+        e.alt1 = 0;
+        e.alt1_reason = "constant_buffer_not_bound";
+        run_value_case("cb_full_value", 2, e,
+                       " binding=whole first_constant=0 shader_slot=2 ignored_value=0",
+                       false);
+    }
+
+    // --- the window cases -------------------------------------------------
+    {
+        UintExpect e;
+        e.want = kCbFirst;
+        e.alt1 = 0;
+        e.alt1_reason = "constant_buffer_first_constant_ignored";
+        run_value_case("cb_first_const", 0, e,
+                       " binding=window first_constant=16 num_constants=16 shader_slot=0"
+                       " ignored_value=0",
+                       true);
+    }
+    {
+        UintExpect e;
+        e.want = kCbFirst + 4;
+        e.alt1 = 4;
+        e.alt1_reason = "constant_buffer_first_constant_ignored";
+        run_value_case("cb_first_const_plus_shader_offset", 4, e,
+                       " binding=window first_constant=16 num_constants=16 shader_slot=4"
+                       " ignored_value=4",
+                       true);
+    }
+    {
+        // Slot 20 is past the 16-wide window: the contract says 0. 36 means the
+        // window start was applied but its length was not; 20 means neither was.
+        // A 0 here is also what an unbound constant buffer answers, so this item
+        // only means something together with cb_first_const, which fails on 0.
+        UintExpect e;
+        e.want = 0;
+        e.alt1 = kCbFirst + 20;
+        e.alt1_reason = "constant_buffer_num_constants_ignored";
+        e.alt2 = 20;
+        e.alt2_reason = "constant_buffer_first_constant_ignored";
+        run_value_case("cb_num_constants_bound", 20, e,
+                       " binding=window first_constant=16 num_constants=16 shader_slot=20"
+                       " expect_out_of_window_zero alt_values=36,20",
+                       true);
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d driver=%s\n", path, items, failed,
+        warp ? "warp" : "hardware");
+    return failed ? 2 : 0;
+}
+
 int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "a8-upload") return run_a8_upload(warp, debug_layer);
     if (mode == "rt-to-srv") return run_rt_to_srv(warp, debug_layer);
@@ -9713,6 +10491,8 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "upload-paths") return run_upload_paths(warp, debug_layer);
     if (mode == "mixed-fetch") return run_mixed_fetch(warp, debug_layer);
     if (mode == "int-attribs") return run_int_attribs(warp, debug_layer);
+    if (mode == "srv-offset") return run_srv_offset(warp, debug_layer);
+    if (mode == "cb-offset") return run_cb_offset(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
     if (mode == "dwrite-offscreen") return run_dwrite_offscreen(warp, debug_layer);
     if (mode == "bitmap-brush") return run_bitmap_brush(warp, debug_layer);
@@ -9843,6 +10623,22 @@ void usage() {
         "                    as the D2D text shader does: float4 control, uint4 in\n"
         "                    one slot, uint4 across two slots, uint4 per instance,\n"
         "                    and R16_UINT, each judged by the exact centre pixel\n"
+        "  --mode srv-offset  resource views that do not start at element 0,\n"
+        "                    the shape a glyph atlas and a run-data buffer use:\n"
+        "                    a Buffer<uint> view at FirstElement 7 (Load(0) must\n"
+        "                    be 1007, not 1000), a Texture2D<uint> view at\n"
+        "                    MostDetailedMip 2 (must be 300, not 100), and a\n"
+        "                    whole-resource control that fetches inside and\n"
+        "                    outside an atlas sub-rect in one draw. Every value\n"
+        "                    is compared bit exactly in an R32_UINT target\n"
+        "  --mode cb-offset  a constant buffer bound as a window, as the glyph\n"
+        "                    shader needs: VSSetConstantBuffers1 with\n"
+        "                    FirstConstant 16 and NumConstants 16 (both must be\n"
+        "                    multiples of 16, so 8/4 would be dropped by the\n"
+        "                    runtime), plus a full-buffer geometry control and a\n"
+        "                    full-buffer value control. cb0[0] must read slot 16,\n"
+        "                    cb0[4] slot 20, and slot 20 (past the window) must\n"
+        "                    read 0\n"
         "  --driver warp     control run through WARP; does not prove GPU support\n"
         "  --debug-layer     request D3D11 debug device (fails if SDK layer absent)\n"
         "  --log PATH        also append the same lines to PATH (truncating)\n"
@@ -9931,6 +10727,10 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("mixed-fetch");
             } else if (value == L"int-attribs") {
                 modes.push_back("int-attribs");
+            } else if (value == L"srv-offset") {
+                modes.push_back("srv-offset");
+            } else if (value == L"cb-offset") {
+                modes.push_back("cb-offset");
             } else {
                 out("invalid --mode=%s\n", utf8(value.c_str()).c_str());
                 usage();
