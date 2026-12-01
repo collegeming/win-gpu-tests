@@ -483,7 +483,7 @@ jobs:
       - name: Build Vulkan msaa layout probe
         shell: cmd
         run: |
-          cl /nologo /EHsc /O2 /std:c++17 /I . test_vk_msaa_layout.cpp /Fe:vk_msaa_layout_arm64.exe
+          cl /nologo /EHsc /O2 /std:c++17 /I third_party\vulkan\include test_vk_msaa_layout.cpp /Fe:vk_msaa_layout_arm64.exe
           if errorlevel 1 exit /b 1
       - uses: actions/upload-artifact@v4
         with:
