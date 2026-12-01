@@ -460,9 +460,22 @@ static bool run_case(const char *icd, const Case &c, VkInstance inst, VkPhysical
             }
         }
         vkUnmapMemory(dev, buf_mem);
-        // The triangle fills half the frame and the clear fills the other half, so
-        // a correct resolve shows both a saturated green and a saturated magenta.
-        pass = (mx > 247) && (mn < 8);
+        // Magenta is (R=1, G=0, B=1): its green is zero, so a clear-only target can
+        // never reach a high green and the green channel alone cannot tell magenta
+        // from black. Judge the draw case on green, the clear case on red.
+        if (c.draw) {
+            pass = (mx > 247) && (mn < 8);
+        } else {
+            int mn_r = 255, mx_r = 0;
+            for (int y = 4; y < H - 4; y++) {
+                for (int x = 4; x < W - 4; x++) {
+                    int r = px[(y * W + x) * 4 + 2];
+                    if (r < mn_r) mn_r = r;
+                    if (r > mx_r) mx_r = r;
+                }
+            }
+            pass = (mn_r > 247) && (mx_r > 247);
+        }
     } while (false);
 
     std::printf("MODE=vk-resolve ITEM=%s draw=%d resolve_by=%s distinct_green=%d min=%d max=%d "
