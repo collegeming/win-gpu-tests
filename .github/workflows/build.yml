@@ -491,3 +491,27 @@ jobs:
             SHA256SUMS-vk-msaa-rendering.txt
             build-info-vk-msaa-rendering.txt
           if-no-files-found: error
+  reference-vk-msaa-rendering:
+    needs: spirv
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: compute-spirv
+      - name: Install Mesa Vulkan software driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - name: Build Vulkan MSAA rendering probe
+        run: c++ -std=c++17 -O2 -I third_party/vulkan/include test_vk_msaa_rendering.cpp -o vk_msaa_rendering -ldl
+      - name: Verify all six cases with lavapipe
+        run: |
+          set -euo pipefail
+          icd=$(dpkg-query -L mesa-vulkan-drivers | grep '/libvulkan_lvp[.]so$')
+          test -f "$icd"
+          printf 'icd_path=%s\n' "$icd"
+          dpkg-query -W -f='${Package}=${Version}\n' mesa-vulkan-drivers
+          log="$RUNNER_TEMP/vk-msaa-lavapipe.log"
+          ./vk_msaa_rendering "$icd" | tee "$log"
+          grep -Fxq 'MODE=vk-msaa-rendering SUMMARY passed=6 failed=0 skipped=0 errors=0 not_run=0 RESULT=PASS' "$log"

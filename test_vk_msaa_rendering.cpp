@@ -1,9 +1,13 @@
 // Compare render-pass and dynamic rendering with the same BGRA8 triangle,
-// image barriers and explicit 4x resolve. Run with the absolute path of an ICD DLL.
+// image barriers and explicit 4x resolve. Run with the absolute path of an ICD library.
 // Exit codes are 0 for all cases passing, 2 for a pixel mismatch, 3 for a probe
 // or Vulkan error, and 4 for unsupported cases with no failures.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <cstdio>
 #include <cstdint>
@@ -29,7 +33,11 @@ static constexpr VkExtent3D extent{W, H, 1};
 static constexpr VkRect2D render_area{{0, 0}, {W, H}};
 
 struct Context {
+#ifdef _WIN32
     HMODULE module = nullptr;
+#else
+    void *module = nullptr;
+#endif
     VkInstance instance = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -48,7 +56,13 @@ struct Context {
         if (pool) destroy_pool(dev, pool, nullptr);
         if (dev) destroy_device(dev, nullptr);
         if (instance) destroy_instance(instance, nullptr);
-        if (module) FreeLibrary(module);
+        if (module) {
+#ifdef _WIN32
+            FreeLibrary(module);
+#else
+            dlclose(module);
+#endif
+        }
     }
 };
 
@@ -504,8 +518,14 @@ static Result run_case(Context &ctx, const Case &c, VkQueue queue,
     return report(c, result, reason);
 }
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t **argv) {
+#else
+int main(int argc, char **argv) {
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
+    Context ctx;
+#ifdef _WIN32
     if (argc != 2 || std::wcslen(argv[1]) < 3 ||
         !((argv[1][1] == L':' && (argv[1][2] == L'\\' || argv[1][2] == L'/')) ||
           (argv[1][0] == L'\\' && argv[1][1] == L'\\'))) {
@@ -513,19 +533,40 @@ int wmain(int argc, wchar_t **argv) {
         return setup_result(Result::error, "explicit_icd_path_required");
     }
 
-    Context ctx;
     ctx.module = LoadLibraryExW(argv[1], nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!ctx.module) {
         std::printf("  stage=LoadLibraryExW win32_error=%lu\n", GetLastError());
         return setup_result(Result::error, "icd_load_failed");
     }
     std::printf("probe=vk-msaa-rendering icd_path=%ls\n", argv[1]);
-    const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(ctx.module, "vk_icdGetInstanceProcAddr"));
+#else
+    if (argc != 2 || argv[1][0] != '/') {
+        std::fputs("Usage: vk_msaa_rendering <absolute ICD .so path>\n", stderr);
+        return setup_result(Result::error, "explicit_icd_path_required");
+    }
+
+    ctx.module = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!ctx.module) {
+        const char *error = dlerror();
+        std::printf("  stage=dlopen dlerror=%s\n", error ? error : "unknown");
+        return setup_result(Result::error, "icd_load_failed");
+    }
+    std::printf("probe=vk-msaa-rendering icd_path=%s\n", argv[1]);
+#endif
+
+    const auto icd_symbol = [&ctx](const char *name) {
+#ifdef _WIN32
+        return GetProcAddress(ctx.module, name);
+#else
+        return dlsym(ctx.module, name);
+#endif
+    };
+    const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(icd_symbol("vk_icdGetInstanceProcAddr"));
     if (!gipa) return setup_result(Result::error, "vk_icdGetInstanceProcAddr_missing");
 
     using Negotiate = VkResult (VKAPI_PTR *)(uint32_t *);
     constexpr char negotiate_name[] = "vk_icdNegotiateLoaderICDInterfaceVersion";
-    auto negotiate = reinterpret_cast<Negotiate>(GetProcAddress(ctx.module, negotiate_name));
+    auto negotiate = reinterpret_cast<Negotiate>(icd_symbol(negotiate_name));
     if (!negotiate) negotiate = reinterpret_cast<Negotiate>(gipa(VK_NULL_HANDLE, negotiate_name));
     uint32_t icd_interface = 7;
     if (!negotiate) icd_interface = 1;
