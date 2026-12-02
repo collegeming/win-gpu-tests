@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'test_d3d11.cpp'
+      - 'test_d3d11_msaa_rendering.cpp'
       - 'test_vk_features.cpp'
       - 'test_vk_compute.cpp'
       - 'test_vk_uint_rt.cpp'
@@ -490,6 +491,39 @@ jobs:
             vk_msaa_rendering_arm64.exe
             SHA256SUMS-vk-msaa-rendering.txt
             build-info-vk-msaa-rendering.txt
+          if-no-files-found: error
+      - name: Build D3D11 MSAA rendering probe
+        shell: cmd
+        run: cl /nologo /EHsc /O2 /W4 /std:c++17 test_d3d11_msaa_rendering.cpp /Fe:d3d11_msaa_rendering_arm64.exe d3d11.lib dxgi.lib d3dcompiler.lib
+      - name: Verify the ARM64 binary and gate all three cases with WARP
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'd3d11_msaa_rendering_arm64.exe'
+          $exePath = (Resolve-Path -LiteralPath $exe).Path
+          $bytes = [IO.File]::ReadAllBytes($exePath)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0xaa64) { throw 'Expected ARM64 PE' }
+          $log = 'd3d11-msaa-warp.log'
+          & $exePath --driver warp | Tee-Object -FilePath $log
+          $warpExit = $LASTEXITCODE
+          $expected = 'MODE=d3d11-msaa-rendering SUMMARY passed=3 failed=0 not_run=0 RESULT=PASS'
+          if ($warpExit -ne 0 -or ($expected -cnotin (Get-Content -LiteralPath $log))) {
+            throw "WARP 3/3 gate failed (exit=$warpExit)"
+          }
+          $exe, $log | ForEach-Object {
+            $sha = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$sha  $_"
+          } | Tee-Object -FilePath SHA256SUMS-d3d11-msaa-rendering.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-d3d11-msaa-rendering-arm64
+          path: |
+            d3d11_msaa_rendering_arm64.exe
+            d3d11-msaa-warp.log
+            SHA256SUMS-d3d11-msaa-rendering.txt
           if-no-files-found: error
   reference-vk-msaa-rendering:
     needs: spirv
