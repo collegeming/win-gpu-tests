@@ -8,6 +8,9 @@ on:
       - 'test_vk_features.cpp'
       - 'test_vk_compute.cpp'
       - 'test_vk_uint_rt.cpp'
+      - 'test_vk_msaa_rendering.cpp'
+      - 'msaa_diag.vert'
+      - 'msaa_green.frag'
       - 'uint_rt.vert'
       - 'uint_rt.frag'
       - 'float_rt.frag'
@@ -46,6 +49,11 @@ jobs:
           xxd -i -n uint_rt_frag_spirv uint_rt_frag.spv > uint_rt_frag_spirv.h
           xxd -i -n float_rt_frag_spirv float_rt_frag.spv > float_rt_frag_spirv.h
           ls -l uint_rt_vert_spirv.h uint_rt_frag_spirv.h float_rt_frag_spirv.h
+      - name: Compile MSAA rendering shaders to SPIR-V
+        run: |
+          set -euo pipefail
+          glslangValidator -V --target-env vulkan1.0 --vn msaa_rendering_vert_spirv -o msaa_rendering_vert_spirv.h msaa_diag.vert
+          glslangValidator -V --target-env vulkan1.0 --vn msaa_rendering_frag_spirv -o msaa_rendering_frag_spirv.h msaa_green.frag
       - uses: actions/upload-artifact@v4
         with:
           name: compute-spirv
@@ -55,6 +63,8 @@ jobs:
             uint_rt_vert_spirv.h
             uint_rt_frag_spirv.h
             float_rt_frag_spirv.h
+            msaa_rendering_vert_spirv.h
+            msaa_rendering_frag_spirv.h
           if-no-files-found: error
   build:
     needs: spirv
@@ -442,3 +452,42 @@ jobs:
           path: text-glyph-package/
           if-no-files-found: error
           retention-days: 30
+  build-vk-msaa-rendering:
+    needs: spirv
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: compute-spirv
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+      - name: Build Vulkan MSAA rendering probe
+        shell: cmd
+        run: cl /nologo /EHsc /O2 /std:c++17 /I third_party\vulkan\include test_vk_msaa_rendering.cpp /Fe:vk_msaa_rendering_arm64.exe
+      - name: Verify and identify the ARM64 binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'vk_msaa_rendering_arm64.exe'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0xaa64) { throw 'Expected ARM64 PE' }
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $exe" | Set-Content SHA256SUMS-vk-msaa-rendering.txt -Encoding ascii
+          @"
+          source_commit=$env:GITHUB_SHA
+          run_id=$env:GITHUB_RUN_ID
+          run_attempt=$env:GITHUB_RUN_ATTEMPT
+          machine=0x$($machine.ToString('x4'))
+          "@ | Set-Content build-info-vk-msaa-rendering.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-vk-msaa-rendering-arm64
+          path: |
+            vk_msaa_rendering_arm64.exe
+            SHA256SUMS-vk-msaa-rendering.txt
+            build-info-vk-msaa-rendering.txt
+          if-no-files-found: error
