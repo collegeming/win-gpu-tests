@@ -5735,6 +5735,10 @@ void report_vb_item(const char* path, const char* item, const SmallRead& back,
 // third but losing the second, which no plain Draw/offset case reproduces, so
 // these cases use exactly that shape: three quads at a third of the target
 // each, one shared vertex buffer, and the four ways to select the quad.
+// Full-screen quad: four vertices, drawn with kIdx6.
+const float kFullscreen4[] = {-1.0f, -1.0f, -1.0f, 1.0f,
+                              1.0f, -1.0f, 1.0f, 1.0f};
+
 const float kThirds[] = {
     // quad 0: x -1.0 .. -0.3333
     -1.0f, -1.0f, -1.0f, 1.0f, -0.3333f, -1.0f, -0.3333f, 1.0f,
@@ -6191,16 +6195,10 @@ int run_state_per_draw(bool warp, bool debug_layer) {
         });
     }
 
-    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
-    return failed ? 2 : 0;
-}
-
     // Full-screen quad drawn three times, each with the viewport limited to
     // one third. D2D's AA composite pass maps a bounding box through the
     // viewport, so a dropped viewport update moves the quad instead of
     // dropping it: the previous third gets overdrawn and the current stays.
-    static const float kFullscreen4[] = {-1.0f, -1.0f, -1.0f, 1.0f,
-                                         1.0f, -1.0f, 1.0f, 1.0f};
     ComPtr<ID3D11Buffer> vb_full;
     if (create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb_full)) {
@@ -6253,6 +6251,240 @@ int run_state_per_draw(bool warp, bool debug_layer) {
         viewport_case("viewport_per_draw", true);
         viewport_case("viewport_static", false);
     }
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+// Mimics the shape of D2D's per-primitive AA path: every primitive costs two
+// draws sharing one 8-bit coverage mask (write the mask, then composite it).
+// If alternate primitives go missing here too, the bug is this two-draw shape
+// and not anything D2D-internal.
+int run_aa_pipeline(bool warp, bool debug_layer) {
+    const char* path = "aa-pipeline";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    const char* kMaskWritePs =
+        "float4 main() : SV_Target { return float4(1.0f, 1.0f, 1.0f, 1.0f); }\n";
+    const char* kCompositePs =
+        "Texture2D t0 : register(t0);\n"
+        "SamplerState s0 : register(s0);\n"
+        "float4 main(float4 p : SV_POSITION) : SV_Target {\n"
+        "    float m = t0.Sample(s0, p.xy / 256.0f).r;\n"
+        "    return float4(0.0f, 0.0f, 0.0f, m);\n"
+        "}\n";
+
+    ComPtr<ID3DBlob> vs_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "aa_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    ComPtr<ID3D11VertexShader> vs;
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                          vs_blob->GetBufferSize(), nullptr,
+                                          vs.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=vs_create_failed\n", path);
+        return 2;
+    }
+    auto make_ps = [&](const char* name, const char* src,
+                       ComPtr<ID3D11PixelShader>& ps) -> bool {
+        ComPtr<ID3DBlob> blob;
+        const char* used_ps = nullptr;
+        HRESULT h = a8_compile(path, name, src, "ps_5_0", "ps_4_0",
+                               blob.GetAddressOf(), &used_ps);
+        if (FAILED(h)) return false;
+        h = g.device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(),
+                                        nullptr, ps.GetAddressOf());
+        return SUCCEEDED(h);
+    };
+    ComPtr<ID3D11PixelShader> ps_mask, ps_comp;
+    if (!make_ps("aa_ps_mask", kMaskWritePs, ps_mask) ||
+        !make_ps("aa_ps_comp", kCompositePs, ps_comp)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=ps_create_failed\n", path);
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> target, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, 256,
+                       D3D11_BIND_RENDER_TARGET, target, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv_target;
+    hr = g.device->CreateRenderTargetView(target.Get(), nullptr,
+                                          rtv_target.GetAddressOf());
+
+    ComPtr<ID3D11Texture2D> mask_a, stage_a, mask_b, stage_b;
+    const bool masks_ok =
+        SUCCEEDED(hr) &&
+        small_texture(path, g.device.Get(), DXGI_FORMAT_R8_UNORM, 256,
+                      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, mask_a,
+                      stage_a) &&
+        small_texture(path, g.device.Get(), DXGI_FORMAT_R8_UNORM, 256,
+                      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, mask_b,
+                      stage_b);
+    ComPtr<ID3D11RenderTargetView> rtv_a, rtv_b;
+    ComPtr<ID3D11ShaderResourceView> srv_a, srv_b;
+    if (!masks_ok ||
+        FAILED(g.device->CreateRenderTargetView(mask_a.Get(), nullptr, rtv_a.GetAddressOf())) ||
+        FAILED(g.device->CreateShaderResourceView(mask_a.Get(), nullptr, srv_a.GetAddressOf())) ||
+        FAILED(g.device->CreateRenderTargetView(mask_b.Get(), nullptr, rtv_b.GetAddressOf())) ||
+        FAILED(g.device->CreateShaderResourceView(mask_b.Get(), nullptr, srv_b.GetAddressOf()))) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=mask_create_failed\n", path);
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, 256, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11BlendState> blend;
+    hr = g.device->CreateBlendState(&bd, blend.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3D11SamplerState> samp;
+    {
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        g.device->CreateSamplerState(&sd, samp.GetAddressOf());
+    }
+
+    ComPtr<ID3D11Buffer> vb, ib, vb_full;
+    if (!create_buffer(path, g.device.Get(), kThirds, sizeof(kThirds),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx18, sizeof(kIdx18),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib) ||
+        !create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb_full)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+    const D3D11_RECT full_scissor = {0, 0, 256, 256};
+
+    int items = 0;
+    int failed = 0;
+    auto run_case = [&](const char* item, int count, bool ping_pong) {
+        g.context->ClearRenderTargetView(rtv_target.Get(), white);
+        g.context->ClearRenderTargetView(rtv_a.Get(), zero4);
+        g.context->ClearRenderTargetView(rtv_b.Get(), zero4);
+        for (int i = 0; i < count; ++i) {
+            ID3D11RenderTargetView* mask_rtv =
+                (ping_pong && (i % 2)) ? rtv_b.Get() : rtv_a.Get();
+            ID3D11ShaderResourceView* mask_srv =
+                (ping_pong && (i % 2)) ? srv_b.Get() : srv_a.Get();
+            // Pass 1: coverage into the 8-bit mask.
+            g.context->ClearRenderTargetView(mask_rtv, zero4);
+            g.context->OMSetRenderTargets(1, &mask_rtv, nullptr);
+            g.context->OMSetBlendState(nullptr, zero4, 0xffffffff);
+            g.context->RSSetScissorRects(1, &full_scissor);
+            g.context->PSSetShader(ps_mask.Get(), nullptr, 0);
+            ID3D11Buffer* vbs = vb.Get();
+            g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+            g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+            g.context->DrawIndexed(6, 0, 4 * i);
+            // Pass 2: composite the mask onto the target.
+            g.context->OMSetRenderTargets(1, rtv_target.GetAddressOf(), nullptr);
+            g.context->OMSetBlendState(blend.Get(), zero4, 0xffffffff);
+            g.context->PSSetShader(ps_comp.Get(), nullptr, 0);
+            ID3D11SamplerState* ss = samp.Get();
+            g.context->PSSetSamplers(0, 1, &ss);
+            g.context->PSSetShaderResources(0, 1, &mask_srv);
+            ID3D11Buffer* vbf = vb_full.Get();
+            g.context->IASetVertexBuffers(0, 1, &vbf, &stride, &offset);
+            g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+        ID3D11ShaderResourceView* none = nullptr;
+        g.context->PSSetShaderResources(0, 1, &none);
+        g.context->OMSetRenderTargets(0, nullptr, nullptr);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), target.Get(),
+                                          staging.Get(), 256, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        char buf[256];
+        int off = 0;
+        bool ok = true;
+        for (int i = 0; i < count; ++i) {
+            const PixelStats s = analyze(back.bytes.data(), back.pitch, 256, 256,
+                                         thirds[i]);
+            if (s.dark <= kVbMinDark) ok = false;
+            off += _snprintf_s(buf + off, sizeof(buf) - off, _TRUNCATE, "%s%c_dark=%llu",
+                               i ? " " : "", 'a' + i, s.dark);
+        }
+        out("MODE=%s ITEM=%s RESULT=%s %s reason=%s\n", path, item, ok ? "PASS" : "FAIL",
+            buf, ok ? "ok" : "primitive_missing");
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    run_case("aa_one_primitive", 1, false);
+    run_case("aa_two_primitives", 2, false);
+    run_case("aa_three_primitives", 3, false);
+    run_case("aa_three_ping_pong", 3, true);
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
 
 int run_dyn_rename(bool warp, bool debug_layer) {
     const char* path = "dyn-rename";    Gpu g;
@@ -11514,6 +11746,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "forced-sample") return run_forced_sample(warp, debug_layer);
     if (mode == "msaa-aa") return run_msaa_aa(warp, debug_layer);
     if (mode == "geom-batch") return run_geom_batch(warp, debug_layer);
+    if (mode == "aa-pipeline") return run_aa_pipeline(warp, debug_layer);
     if (mode == "state-per-draw") return run_state_per_draw(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
@@ -11750,6 +11983,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("coverage-mask");
             } else if (value == L"geom-batch") {
                 modes.push_back("geom-batch");
+            } else if (value == L"aa-pipeline") {
+                modes.push_back("aa-pipeline");
             } else if (value == L"state-per-draw") {
                 modes.push_back("state-per-draw");
             } else if (value == L"dyn-rename") {
