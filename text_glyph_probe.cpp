@@ -1570,6 +1570,10 @@ const char* kInstRectVsSource =
     "    return float4(ndc, 0.0f, 1.0f);\n"
     "}\n";
 
+HRESULT a8_compile(const char* path, const char* label, const char* source, const char* hi,
+                   const char* lo, ID3DBlob** blob, const char** used);
+extern const char* kQuadPsSource;
+
 int run_inst_rect(bool warp, bool debug_layer) {
     const char* path = "inst-rect";
     Gpu g;
