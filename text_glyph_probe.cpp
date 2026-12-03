@@ -5904,9 +5904,299 @@ int run_geom_batch(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
-int run_dyn_rename(bool warp, bool debug_layer) {
-    const char* path = "dyn-rename";
+    // Six cases where every draw is preceded by exactly one kind of state
+    // change. D2D issues one such change per primitive, so whichever kind the
+    // driver drops on alternate draws is what loses alternate primitives.
+int run_state_per_draw(bool warp, bool debug_layer) {
+    const char* path = "state-per-draw";
     Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    const char* kGrayPs =
+        "float4 main() : SV_Target { return float4(0.6f, 0.6f, 0.6f, 1.0f); }\n";
+    const char* kTexPs =
+        "Texture2D t0 : register(t0);\n"
+        "SamplerState s0 : register(s0);\n"
+        "float4 main(float4 p : SV_POSITION) : SV_Target {\n"
+        "    return t0.Sample(s0, float2(0.5f, 0.5f));\n"
+        "}\n";
+    const char* kCbPs =
+        "cbuffer C0 : register(b0) { float4 color; };\n"
+        "float4 main() : SV_Target { return color; }\n";
+
+    ComPtr<ID3DBlob> vs_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "spd_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    ComPtr<ID3D11VertexShader> vs;
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                          vs_blob->GetBufferSize(), nullptr,
+                                          vs.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=vs_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    auto make_ps = [&](const char* name, const char* src,
+                       ComPtr<ID3D11PixelShader>& ps) -> bool {
+        ComPtr<ID3DBlob> blob;
+        const char* used_ps = nullptr;
+        HRESULT h = a8_compile(path, name, src, "ps_5_0", "ps_4_0",
+                               blob.GetAddressOf(), &used_ps);
+        if (FAILED(h)) {
+            out("MODE=%s stage=%s compile_failed hr=0x%08lx\n", path, name,
+                static_cast<unsigned long>(h));
+            return false;
+        }
+        h = g.device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(),
+                                        nullptr, ps.GetAddressOf());
+        return SUCCEEDED(h);
+    };
+    ComPtr<ID3D11PixelShader> ps_black, ps_gray, ps_tex, ps_cb;
+    if (!make_ps("spd_ps_black", kQuadPsSource, ps_black) ||
+        !make_ps("spd_ps_gray", kGrayPs, ps_gray) ||
+        !make_ps("spd_ps_tex", kTexPs, ps_tex) ||
+        !make_ps("spd_ps_cb", kCbPs, ps_cb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=ps_create_failed\n", path);
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->PSSetShader(ps_black.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kThirds, sizeof(kThirds),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx18, sizeof(kIdx18),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+    const D3D11_RECT quad_scissor[3] = {{0, 0, 86, kVbSize}, {85, 0, 171, kVbSize},
+                                        {170, 0, 256, kVbSize}};
+    const D3D11_RECT full_scissor = {0, 0, kVbSize, kVbSize};
+
+    enum Expect { kDark, kGrayMode };
+    int items = 0;
+    int failed = 0;
+    auto judge = [&](const char* item, const Expect exp[3], auto&& draws) {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        g.context->RSSetScissorRects(1, &full_scissor);
+        draws();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        PixelStats s[3];
+        for (int i = 0; i < 3; ++i)
+            s[i] = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize, thirds[i]);
+        const char* reason[3];
+        bool ok = true;
+        for (int i = 0; i < 3; ++i) {
+            if (exp[i] == kDark) {
+                reason[i] = s[i].dark > kVbMinDark ? "ok" : "missing";
+            } else {
+                reason[i] = s[i].nonwhite <= kVbMinDark
+                                ? "missing"
+                                : (s[i].dark > kVbMinDark / 10 ? "stale_black" : "ok");
+            }
+            if (strcmp(reason[i], "ok") != 0) ok = false;
+        }
+        out("MODE=%s ITEM=%s RESULT=%s a_dark=%llu a_nonwhite=%llu b_dark=%llu"
+            " b_nonwhite=%llu c_dark=%llu c_nonwhite=%llu reason=%s/%s/%s\n",
+            path, item, ok ? "PASS" : "FAIL", s[0].dark, s[0].nonwhite, s[1].dark,
+            s[1].nonwhite, s[2].dark, s[2].nonwhite, reason[0], reason[1], reason[2]);
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    const Expect all_dark[3] = {kDark, kDark, kDark};
+    const Expect alt[3] = {kDark, kGrayMode, kDark};
+
+    // A dropped scissor update would clip the next quad with the previous rect.
+    judge("scissor_per_draw", all_dark, [&]() {
+        g.context->PSSetShader(ps_black.Get(), nullptr, 0);
+        for (int i = 0; i < 3; ++i) {
+            g.context->RSSetScissorRects(1, &quad_scissor[i]);
+            g.context->DrawIndexed(6, 0, 4 * i);
+        }
+    });
+
+    // Control for the case above: one static scissor, one indexed draw.
+    judge("scissor_static", all_dark, [&]() {
+        g.context->PSSetShader(ps_black.Get(), nullptr, 0);
+        g.context->RSSetScissorRects(1, &full_scissor);
+        g.context->DrawIndexed(18, 0, 0);
+    });
+
+    // Equivalent opaque blend states, rebound before every draw.
+    ComPtr<ID3D11BlendState> bs_a, bs_b;
+    {
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        g.device->CreateBlendState(&bd, bs_a.GetAddressOf());
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+        g.device->CreateBlendState(&bd, bs_b.GetAddressOf());
+    }
+    const float bf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    judge("blend_alternate_states", all_dark, [&]() {
+        g.context->PSSetShader(ps_black.Get(), nullptr, 0);
+        for (int i = 0; i < 3; ++i) {
+            g.context->OMSetBlendState(i % 2 ? bs_b.Get() : bs_a.Get(), bf, 0xffffffff);
+            g.context->DrawIndexed(6, 0, 4 * i);
+        }
+    });
+
+    // Pixel shader object swapped per draw; the middle quad must turn gray.
+    judge("ps_switch_per_draw", alt, [&]() {
+        for (int i = 0; i < 3; ++i) {
+            g.context->PSSetShader(i == 1 ? ps_gray.Get() : ps_black.Get(), nullptr, 0);
+            g.context->DrawIndexed(6, 0, 4 * i);
+        }
+    });
+
+    // Constant buffer updated per draw; a stale value paints black, not gray.
+    ComPtr<ID3D11Buffer> cb;
+    {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        const float init[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = init;
+        g.device->CreateBuffer(&bd, &sd, cb.GetAddressOf());
+    }
+    judge("cb_update_per_draw", alt, [&]() {
+        g.context->PSSetShader(ps_cb.Get(), nullptr, 0);
+        ID3D11Buffer* cbs = cb.Get();
+        g.context->PSSetConstantBuffers(0, 1, &cbs);
+        for (int i = 0; i < 3; ++i) {
+            const float v = i == 1 ? 0.6f : 0.0f;
+            const float color[4] = {v, v, v, 1.0f};
+            g.context->UpdateSubresource(cb.Get(), 0, nullptr, color, 0, 0);
+            g.context->DrawIndexed(6, 0, 4 * i);
+        }
+    });
+
+    // 1x1 textures bound per draw; a stale binding paints black, not gray.
+    ComPtr<ID3D11Texture2D> t_black, t_gray;
+    ComPtr<ID3D11ShaderResourceView> srv_black, srv_gray;
+    auto make_1x1 = [&](const char* name, float v, ComPtr<ID3D11Texture2D>& t,
+                        ComPtr<ID3D11ShaderResourceView>& srv) -> bool {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 1;
+        d.Height = 1;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_IMMUTABLE;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const uint8_t shade = static_cast<uint8_t>(v * 255.0f + 0.5f);
+        const uint8_t px[4] = {shade, shade, shade, 255};
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = px;
+        sd.SysMemPitch = 4;
+        const HRESULT h = g.device->CreateTexture2D(&d, &sd, t.GetAddressOf());
+        out("MODE=%s stage=create_1x1 name=%s hr=0x%08lx\n", path, name,
+            static_cast<unsigned long>(h));
+        if (FAILED(h)) return false;
+        return SUCCEEDED(g.device->CreateShaderResourceView(t.Get(), nullptr,
+                                                            srv.GetAddressOf()));
+    };
+    ComPtr<ID3D11SamplerState> samp;
+    {
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        g.device->CreateSamplerState(&sd, samp.GetAddressOf());
+    }
+    if (make_1x1("black", 0.0f, t_black, srv_black) &&
+        make_1x1("gray", 0.6f, t_gray, srv_gray)) {
+        judge("srv_switch_per_draw", alt, [&]() {
+            g.context->PSSetShader(ps_tex.Get(), nullptr, 0);
+            ID3D11SamplerState* ss = samp.Get();
+            g.context->PSSetSamplers(0, 1, &ss);
+            for (int i = 0; i < 3; ++i) {
+                ID3D11ShaderResourceView* v =
+                    i == 1 ? srv_gray.Get() : srv_black.Get();
+                g.context->PSSetShaderResources(0, 1, &v);
+                g.context->DrawIndexed(6, 0, 4 * i);
+            }
+        });
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+int run_dyn_rename(bool warp, bool debug_layer) {
+    const char* path = "dyn-rename";    Gpu g;
     if (!gpu_create(path, warp, debug_layer, g)) {
         ++g_failures;
         out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
@@ -11166,6 +11456,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "forced-sample") return run_forced_sample(warp, debug_layer);
     if (mode == "msaa-aa") return run_msaa_aa(warp, debug_layer);
     if (mode == "geom-batch") return run_geom_batch(warp, debug_layer);
+    if (mode == "state-per-draw") return run_state_per_draw(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -11401,6 +11692,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("coverage-mask");
             } else if (value == L"geom-batch") {
                 modes.push_back("geom-batch");
+            } else if (value == L"state-per-draw") {
+                modes.push_back("state-per-draw");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
