@@ -1371,7 +1371,6 @@ static void install_device_trace(ID3D11Device* dev) {
     }
     }
 }
-    if (hits) {
 
 int run_d2d_batch(bool warp, bool debug_layer) {
     const char* path = "d2d-batch";
