@@ -1272,13 +1272,12 @@ static void patch_context_vtable(void* iface, int slot) {
 static void install_draw_trace(ID3D11DeviceContext* ctx) {
     if (!ctx) return;
     patch_context_vtable(ctx, 0);
-    const IID* ids[4] = {&__uuidof(ID3D11DeviceContext1), &__uuidof(ID3D11DeviceContext2),
-                         &__uuidof(ID3D11DeviceContext3), &__uuidof(ID3D11DeviceContext4)};
+    const IID* ids[1] = {&__uuidof(ID3D11DeviceContext1)};
     int next = 1;
-    for (int i = 0; i < 4 && next < kMaxTracedIfaces; ++i) {
+    for (int i = 0; i < 1 && next < kMaxTracedIfaces; ++i) {
         IUnknown* p = nullptr;
         const HRESULT qhr = ctx->QueryInterface(*ids[i], reinterpret_cast<void**>(&p));
-        out("TRACE qi ctx%d hr=0x%08lx ptr=%p base=%p\n", i + 1,
+        out("TRACE qi ctx1 hr=0x%08lx ptr=%p base=%p\n",
             static_cast<unsigned long>(qhr), static_cast<void*>(p),
             static_cast<void*>(ctx));
         if (SUCCEEDED(qhr) && p) {
