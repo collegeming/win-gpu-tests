@@ -6479,6 +6479,224 @@ int run_geom_batch(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// dyn-append: how D2D actually feeds its vertex buffer.
+// ---------------------------------------------------------------------------
+// D2D appends one quad per primitive into a single DYNAMIC vertex buffer and
+// then issues one draw per quad. Every earlier mode used only DISCARD, WRITE or
+// READ maps -- Map(WRITE_NO_OVERWRITE) was never exercised anywhere in this
+// probe. A driver that mishandles the append path loses exactly the primitives
+// whose vertices land past the first append, which is the d2d-batch signature:
+// the 2nd, 4th ... primitive disappears completely (the region keeps the clear
+// colour), while a Flush() between primitives restores all of them.
+int run_dyn_append(bool warp, bool debug_layer) {
+    const char* path = "dyn-append";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "append_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "append_ps", kQuadPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                      nullptr, vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb;
+    if (!create_buffer(path, g.device.Get(), nullptr, 4096, D3D11_BIND_VERTEX_BUFFER,
+                       D3D11_USAGE_DYNAMIC, vb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const UINT kQuadBytes = 32;  // four vertices, two floats each
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+
+    // Append one quad at `quad * kQuadBytes`, the way D2D appends a primitive.
+    // Map's second argument is a subresource index, never a byte offset, so the
+    // offset has to be added to the returned pointer.
+    auto append_quad = [&](int quad, D3D11_MAP map_type) -> bool {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT mhr = g.context->Map(vb.Get(), 0, map_type, 0, &mapped);
+        out("MODE=%s stage=map quad=%d map_type=%d write_offset=%u hr=0x%08lx\n", path,
+            quad, static_cast<int>(map_type), quad * kQuadBytes,
+            static_cast<unsigned long>(mhr));
+        if (FAILED(mhr)) return false;
+        memcpy(static_cast<uint8_t*>(mapped.pData) + quad * kQuadBytes,
+               kThirds + quad * 8, kQuadBytes);
+        g.context->Unmap(vb.Get(), 0);
+        return true;
+    };
+
+    int items = 0;
+    int failed = 0;
+    auto judge = [&](const char* item, auto&& draws) {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        draws();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        const PixelStats a = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[0]);
+        const PixelStats b = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[1]);
+        const PixelStats c = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[2]);
+        const bool ok = a.dark > kVbMinDark && b.dark > kVbMinDark && c.dark > kVbMinDark;
+        out("MODE=%s ITEM=%s RESULT=%s left_dark=%llu mid_dark=%llu right_dark=%llu"
+            " reason=%s\n", path, item, ok ? "PASS" : "FAIL", a.dark, b.dark, c.dark,
+            ok ? "ok" : (a.dark <= kVbMinDark ? "left_missing"
+                          : (b.dark <= kVbMinDark ? "mid_missing" : "right_missing")));
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    // The shape under test: one Map/Unmap per primitive, appending.
+    judge("three_appends_no_overwrite", [&]() {
+        for (int q = 0; q < 3; ++q) {
+            if (!append_quad(q, D3D11_MAP_WRITE_NO_OVERWRITE)) return;
+            g.context->Draw(6, static_cast<UINT>(q) * 4);
+        }
+    });
+
+    // Same appends with a Flush between primitives: d2d-batch recovers fully
+    // under Flush(), so this is the reference for "append path is fine".
+    judge("three_appends_no_overwrite_flush_between", [&]() {
+        for (int q = 0; q < 3; ++q) {
+            if (!append_quad(q, D3D11_MAP_WRITE_NO_OVERWRITE)) return;
+            g.context->Draw(6, static_cast<UINT>(q) * 4);
+            g.context->Flush();
+        }
+    });
+
+    // One Map for the whole batch, all three quads written, one Unmap: the
+    // other way a batching layer can feed a frame.
+    judge("one_map_no_overwrite_three_draws", [&]() {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT mhr =
+            g.context->Map(vb.Get(), 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
+        out("MODE=%s stage=map_one_batch map_type=3 bytes=%u hr=0x%08lx\n", path,
+            3 * kQuadBytes, static_cast<unsigned long>(mhr));
+        if (FAILED(mhr)) return;
+        memcpy(mapped.pData, kThirds, 3 * kQuadBytes);
+        g.context->Unmap(vb.Get(), 0);
+        g.context->Draw(6, 0);
+        g.context->Draw(6, 4);
+        g.context->Draw(6, 8);
+    });
+
+    // Controls: per-primitive maps that assume no pending use of the range.
+    judge("three_appends_write", [&]() {
+        for (int q = 0; q < 3; ++q) {
+            if (!append_quad(q, D3D11_MAP_WRITE)) return;
+            g.context->Draw(6, static_cast<UINT>(q) * 4);
+        }
+    });
+
+    judge("three_discard_renames", [&]() {
+        for (int q = 0; q < 3; ++q) {
+            if (!append_quad(q, D3D11_MAP_WRITE_DISCARD)) return;
+            g.context->Draw(6, static_cast<UINT>(q) * 4);
+        }
+    });
+
+    // Discard the buffer for the first quad, then append the other two: a
+    // batching layer that grows its buffer does exactly this.
+    judge("discard_then_appends", [&]() {
+        if (!append_quad(0, D3D11_MAP_WRITE_DISCARD)) return;
+        g.context->Draw(6, 0);
+        for (int q = 1; q < 3; ++q) {
+            if (!append_quad(q, D3D11_MAP_WRITE_NO_OVERWRITE)) return;
+            g.context->Draw(6, static_cast<UINT>(q) * 4);
+        }
+    });
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
     // Six cases where every draw is preceded by exactly one kind of state
     // change. D2D issues one such change per primitive, so whichever kind the
     // driver drops on alternate draws is what loses alternate primitives.
@@ -12317,6 +12535,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "forced-sample") return run_forced_sample(warp, debug_layer);
     if (mode == "msaa-aa") return run_msaa_aa(warp, debug_layer);
     if (mode == "geom-batch") return run_geom_batch(warp, debug_layer);
+    if (mode == "dyn-append") return run_dyn_append(warp, debug_layer);
     if (mode == "aa-pipeline") return run_aa_pipeline(warp, debug_layer);
     if (mode == "state-per-draw") return run_state_per_draw(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
@@ -12557,6 +12776,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("coverage-mask");
             } else if (value == L"geom-batch") {
                 modes.push_back("geom-batch");
+            } else if (value == L"dyn-append") {
+                modes.push_back("dyn-append");
             } else if (value == L"aa-pipeline") {
                 modes.push_back("aa-pipeline");
             } else if (value == L"state-per-draw") {
