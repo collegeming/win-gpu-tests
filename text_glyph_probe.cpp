@@ -1207,6 +1207,51 @@ int run_d2d_primitives(bool warp, bool debug_layer) {
 // how many primitives share one BeginDraw/EndDraw pair and in what order, so a
 // dropped later primitive shows as missing ink in its own region while the
 // earlier region stays full.
+// Draw tracing for D2D: the immediate context vtable (and the ID3D11DeviceContext1
+// vtable if it is a separate object) is copied and the Draw / DrawIndexed slots
+// are replaced with trampolines that log and forward. This shows exactly how
+// many draws a D2D batch issues and with what counts, without touching D2D.
+constexpr int kVtblCopySlots = 128;
+constexpr int kVtblDrawIndexed = 22;
+constexpr int kVtblDraw = 23;
+
+typedef void(STDMETHODCALLTYPE* DrawIndexedFn)(ID3D11DeviceContext*, UINT, UINT, INT);
+typedef void(STDMETHODCALLTYPE* DrawFn)(ID3D11DeviceContext*, UINT, UINT);
+
+static unsigned g_trace_seq = 0;
+static DrawIndexedFn g_orig_draw_indexed = nullptr;
+static DrawFn g_orig_draw = nullptr;
+static void** g_trace_vtbl = nullptr;
+
+static void STDMETHODCALLTYPE trace_draw_indexed(ID3D11DeviceContext* self, UINT count,
+                                                 UINT start, INT base) {
+    ++g_trace_seq;
+    out("TRACE draw seq=%u kind=DrawIndexed indices=%u start=%u base=%d\n", g_trace_seq,
+        count, start, base);
+    g_orig_draw_indexed(self, count, start, base);
+}
+
+static void STDMETHODCALLTYPE trace_draw(ID3D11DeviceContext* self, UINT count, UINT start) {
+    ++g_trace_seq;
+    out("TRACE draw seq=%u kind=Draw vertices=%u start=%u\n", g_trace_seq, count, start);
+    g_orig_draw(self, count, start);
+}
+
+static void install_draw_trace(ID3D11DeviceContext* ctx) {
+    if (!ctx || g_trace_vtbl) return;
+    void** orig = *reinterpret_cast<void***>(ctx);
+    void** copy = new void*[kVtblCopySlots];
+    for (int i = 0; i < kVtblCopySlots; ++i) copy[i] = orig[i];
+    g_orig_draw_indexed = reinterpret_cast<DrawIndexedFn>(copy[kVtblDrawIndexed]);
+    g_orig_draw = reinterpret_cast<DrawFn>(copy[kVtblDraw]);
+    copy[kVtblDrawIndexed] = reinterpret_cast<void*>(&trace_draw_indexed);
+    copy[kVtblDraw] = reinterpret_cast<void*>(&trace_draw);
+    *reinterpret_cast<void***>(ctx) = copy;
+    g_trace_vtbl = copy;
+    out("TRACE installed base_vtable=%p draw_indexed=%p draw=%p\n",
+        static_cast<void*>(orig), copy[kVtblDrawIndexed], copy[kVtblDraw]);
+}
+
 int run_d2d_batch(bool warp, bool debug_layer) {
     const char* path = "d2d-batch";
     Gpu g;
@@ -1216,6 +1261,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         return 2;
     }
     gpu_adapter(path, g.device.Get());
+    install_draw_trace(g.context.Get());
 
     ComPtr<IDWriteTextLayout> layout;
     HRESULT hr = g.dwrite->CreateTextLayout(kText, kTextLen, g.format.Get(),
@@ -1236,6 +1282,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     int failed = 0;
     auto case_run = [&](const char* name, auto&& body,
                         std::initializer_list<std::pair<const char*, RECT>> regions) {
+        const unsigned seq_before = g_trace_seq;
         Target t;
         if (!target_create(path, g, warp, t)) {
             ++failed;
@@ -1253,6 +1300,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             return;
         }
         body(t.rt.Get(), black.Get());
+        out("MODE=%s CASE=%s draws=%u\n", path, name, g_trace_seq - seq_before);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (!target_map(path, g, t, mapped)) {
             ++failed;
@@ -1366,6 +1414,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
                                    RECT{292, 4, 364, 76}, RECT{364, 4, 436, 76}};
     auto fills_case = [&](const char* name, int count, bool flush_between,
                           bool aliased) {
+        const unsigned seq_before = g_trace_seq;
         Target t;
         if (!target_create(path, g, warp, t)) {
             ++failed;
@@ -1390,8 +1439,8 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             if (flush_between) t.rt->Flush();
         }
         hr = t.rt->EndDraw();
-        out("MODE=%s CASE=%s stage=end_draw hr=0x%08lx\n", path, name,
-            static_cast<unsigned long>(hr));
+        out("MODE=%s CASE=%s stage=end_draw hr=0x%08lx draws=%u\n", path, name,
+            static_cast<unsigned long>(hr), g_trace_seq - seq_before);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (!target_map(path, g, t, mapped)) {
             ++failed;
