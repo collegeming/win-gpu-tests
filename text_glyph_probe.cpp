@@ -6225,8 +6225,8 @@ int run_state_per_draw(bool warp, bool debug_layer) {
             if (!back.ok) {
                 ++failed;
                 ++g_failures;
-                out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed
-", path, item);
+                out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed", path, item);
+                out("%c", 10);
                 return;
             }
             char buf[256];
@@ -6240,9 +6240,9 @@ int run_state_per_draw(bool warp, bool debug_layer) {
                 off += _snprintf_s(buf + off, sizeof(buf) - off, _TRUNCATE,
                                    "%s%c_dark=%llu", i ? " " : "", 'a' + i, s.dark);
             }
-            out("MODE=%s ITEM=%s RESULT=%s %s reason=%s
-", path, item,
+            out("MODE=%s ITEM=%s RESULT=%s %s reason=%s", path, item,
                 ok ? "PASS" : "FAIL", buf, ok ? "ok" : "third_missing");
+            out("%c", 10);
             if (!ok) {
                 ++failed;
                 ++g_failures;
