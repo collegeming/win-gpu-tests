@@ -1315,6 +1315,49 @@ static void install_draw_trace(ID3D11DeviceContext* ctx) {
     }
 }
 
+typedef HRESULT(STDMETHODCALLTYPE* CreateDeferredContextFn)(ID3D11Device*, UINT,
+                                                             ID3D11DeviceContext**);
+static CreateDeferredContextFn g_orig_create_deferred = nullptr;
+
+static HRESULT STDMETHODCALLTYPE trace_create_deferred(ID3D11Device* self, UINT flags,
+                                                       ID3D11DeviceContext** pp) {
+    const HRESULT hr = g_orig_create_deferred(self, flags, pp);
+    out("TRACE deferred hr=0x%08lx ctx=%p
+", static_cast<unsigned long>(hr),
+        (SUCCEEDED(hr) && pp) ? static_cast<void*>(*pp) : nullptr);
+    if (SUCCEEDED(hr) && pp && *pp) install_draw_trace(*pp);
+    return hr;
+}
+
+// Hook CreateDeferredContext so a deferred context D2D creates gets the same
+// draw trace. The slot is located by the same canary probe; the context index
+// of CreateDeferredContext in this build sits ten entries before the public
+// header index, mirroring the Draw/DrawIndexed shift (22/23 -> 12/13).
+static void install_device_trace(ID3D11Device* dev) {
+    if (!dev) return;
+    void*** obj = reinterpret_cast<void***>(dev);
+    void** orig = *obj;
+    void** copy = new void*[256];
+    for (int i = 0; i < 256; ++i) copy[i] = orig[i];
+    *obj = copy;
+
+    const int slot = 16;
+    void* saved = copy[slot];
+    copy[slot] = reinterpret_cast<void*>(&canary_slot);
+    g_canary_hits = 0;
+    ID3D11DeviceContext* tmp = nullptr;
+    out("TRACE device probe slot=%d\n", slot);
+    dev->CreateDeferredContext(0, &tmp);
+    const unsigned hits = g_canary_hits;
+    copy[slot] = saved;
+    if (tmp) tmp->Release();
+    out("TRACE device create_deferred_slot=%d hits=%u\n", slot, hits);
+    if (hits) {
+        g_orig_create_deferred = reinterpret_cast<CreateDeferredContextFn>(saved);
+        copy[slot] = reinterpret_cast<void*>(&trace_create_deferred);
+    }
+}
+
 int run_d2d_batch(bool warp, bool debug_layer) {
     const char* path = "d2d-batch";
     Gpu g;
@@ -1394,6 +1437,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     // D2D resolves its device during CreateDxgiSurfaceRenderTarget, and a cloned
     // vtable installed before that point makes the runtime bail out.
     install_draw_trace(g.context.Get());
+    install_device_trace(g.device.Get());
     {
         const unsigned calib_before = g_trace_seq;
         g.context->Draw(0, 0);
