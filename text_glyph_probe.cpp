@@ -969,6 +969,20 @@ void dump_ppm(const char* name, const uint8_t* base, int pitch, int width, int h
         }
     }
     fclose(fp);
+    // Raw copy with the row pitch stripped, so the alpha channel can be checked
+    // as well: a primitive composited with alpha 0 leaves RGB untouched but
+    // drives destination alpha down, which distinguishes "not drawn" from
+    // "drawn with zero coverage".
+    char raw[512];
+    _snprintf_s(raw, sizeof(raw), _TRUNCATE, "C:\\Users\\USER\\d2d_%s_raw.bin", name);
+    FILE* rf = fopen(raw, "wb");
+    if (rf) {
+        for (int y = 0; y < height; ++y) {
+            fwrite(base + static_cast<size_t>(y) * static_cast<size_t>(pitch), 1,
+                   static_cast<size_t>(width) * 4, rf);
+        }
+        fclose(rf);
+    }
     out("MODE=d2d-batch stage=ppm_written case=%s file=%s\n", name, file);
 }
 
