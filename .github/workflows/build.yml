@@ -515,9 +515,9 @@ jobs:
           if (-not (Select-String -Path "$dir\self-test.txt" -SimpleMatch 'SELF_TEST=PASS' -Quiet)) { throw 'Missing SELF_TEST=PASS' }
           # Runner evidence only. The hosted runner has no target GPU, so these
           # exits are recorded, never gated; device acceptance is separate.
-          & $exe --mode full --mode d2d-primitives --mode d2d-batch --mode dwrite-offscreen --mode bitmap-brush --mode a8-contract --mode drawline --mode a8-upload --mode rt-to-srv --mode d2d-aa-modes --mode text-paths --mode clip-contract --mode mask-uint --mode dualsrc-blend --mode uint-rt-extreme --mode typed-buffer-srv --mode geom-batch --mode dyn-rename --mode upload-paths --mode inst-rect --mode dyn-append --mode rebind-per-draw --mode texarray-mask --mode discard-per-prim --mode deferred-per-prim --mode cb-map-vs --log "$dir\runner-hardware.txt" | Out-Null
+          & $exe --mode full --mode d2d-primitives --mode d2d-batch --mode dwrite-offscreen --mode bitmap-brush --mode a8-contract --mode drawline --mode a8-upload --mode rt-to-srv --mode d2d-aa-modes --mode text-paths --mode clip-contract --mode mask-uint --mode dualsrc-blend --mode uint-rt-extreme --mode typed-buffer-srv --mode geom-batch --mode dyn-rename --mode upload-paths --mode inst-rect --mode dyn-append --mode rebind-per-draw --mode texarray-mask --mode discard-per-prim --mode deferred-per-prim --mode cb-map-vs --mode atlas-hazard --log "$dir\runner-hardware.txt" | Out-Null
           $hwExit = $LASTEXITCODE
-          & $exe --driver warp --mode full --mode d2d-primitives --mode d2d-batch --mode dwrite-offscreen --mode bitmap-brush --mode a8-contract --mode drawline --mode a8-upload --mode rt-to-srv --mode d2d-aa-modes --mode text-paths --mode clip-contract --mode mask-uint --mode dualsrc-blend --mode uint-rt-extreme --mode typed-buffer-srv --mode geom-batch --mode dyn-rename --mode upload-paths --mode inst-rect --mode dyn-append --mode rebind-per-draw --mode texarray-mask --mode discard-per-prim --mode deferred-per-prim --mode cb-map-vs --log "$dir\runner-warp.txt" | Out-Null
+          & $exe --driver warp --mode full --mode d2d-primitives --mode d2d-batch --mode dwrite-offscreen --mode bitmap-brush --mode a8-contract --mode drawline --mode a8-upload --mode rt-to-srv --mode d2d-aa-modes --mode text-paths --mode clip-contract --mode mask-uint --mode dualsrc-blend --mode uint-rt-extreme --mode typed-buffer-srv --mode geom-batch --mode dyn-rename --mode upload-paths --mode inst-rect --mode dyn-append --mode rebind-per-draw --mode texarray-mask --mode discard-per-prim --mode deferred-per-prim --mode cb-map-vs --mode atlas-hazard --log "$dir\runner-warp.txt" | Out-Null
           $warpExit = $LASTEXITCODE
           # Surface the evidence verdicts in the job log so a non-zero evidence
           # exit is diagnosable without the artifact; the full logs are packaged.
@@ -571,7 +571,7 @@ jobs:
           text_glyph_probe_arm64.exe --mode dualsrc-blend
           text_glyph_probe_arm64.exe --mode uint-rt-extreme
           text_glyph_probe_arm64.exe --mode typed-buffer-srv
-          text_glyph_probe_arm64.exe --mode geom-batch --mode dyn-rename --mode upload-paths --mode inst-rect --mode dyn-append --mode rebind-per-draw --mode texarray-mask --mode discard-per-prim --mode deferred-per-prim --mode cb-map-vs
+          text_glyph_probe_arm64.exe --mode geom-batch --mode dyn-rename --mode upload-paths --mode inst-rect --mode dyn-append --mode rebind-per-draw --mode texarray-mask --mode discard-per-prim --mode deferred-per-prim --mode cb-map-vs --mode atlas-hazard
           text_glyph_probe_arm64.exe --mode full --mode d2d-primitives --mode d2d-batch --mode dwrite-offscreen --mode bitmap-brush --mode a8-contract --mode drawline --mode a8-upload --mode rt-to-srv --mode d2d-aa-modes --mode text-paths --mode clip-contract --mode mask-uint --mode dualsrc-blend --log C:\path\probe.txt
 
           Console ARM64. Creates no window, requests no focus/activation, reads no screen.

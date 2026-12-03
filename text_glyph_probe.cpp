@@ -8372,6 +8372,365 @@ int run_cb_map_vs(bool warp, bool debug_layer) {
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
+// The shape D2D actually uses for per-primitive antialiasing, which aa-pipeline
+// does NOT reproduce: the coverage mask is one atlas that is cleared once per
+// batch. Each primitive writes its coverage into its own slot and is then
+// composited by sampling the whole atlas back through an SRV -- no clear and no
+// flush in between. So slot N is written while slots 0..N-1 are already
+// "readable", and the same texture alternates render-target and shader-read
+// duty several times inside one batch. If PanVK/DXVK mishandles that
+// read-after-write / write-after-read on alternating primitives, the symptom is
+// exactly what the real desktop shows: every second primitive vanishes and the
+// area keeps the clear colour.
+const char* kAtlasVsSource =
+    "struct VSIn { float2 pos : POSITION; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "VSOut main(VSIn i) {\n"
+    "    VSOut o;\n"
+    "    o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    o.uv = i.pos * 0.5f + 0.5f;\n"
+    "    return o;\n"
+    "}\n";
+
+const char* kAtlasCoverPsSource =
+    "float4 main() : SV_Target { return float4(1.0f, 1.0f, 1.0f, 1.0f); }\n";
+
+const char* kAtlasCompositePsSource =
+    "Texture2D g_mask : register(t0);\n"
+    "SamplerState g_sampler : register(s0);\n"
+    "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+    "float4 main(VSOut i) : SV_Target {\n"
+    "    float m = g_mask.Sample(g_sampler, i.uv).r;\n"
+    "    return float4(0.0f, 0.0f, 0.0f, m);\n"
+    "}\n";
+
+int run_atlas_hazard(bool warp, bool debug_layer) {
+    const char* path = "atlas-hazard";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, cover_blob, comp_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "ah_vs", kAtlasVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "ah_cover_ps", kAtlasCoverPsSource, "ps_5_0", "ps_4_0",
+                        cover_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "ah_comp_ps", kAtlasCompositePsSource, "ps_5_0", "ps_4_0",
+                        comp_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> cover_ps, comp_ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(cover_blob->GetBufferPointer(),
+                                         cover_blob->GetBufferSize(), nullptr,
+                                         cover_ps.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(comp_blob->GetBufferPointer(),
+                                         comp_blob->GetBufferSize(), nullptr,
+                                         comp_ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    // The coverage atlas: render target and shader resource at the same time,
+    // exactly like D2D's A8 mask.
+    ComPtr<ID3D11Texture2D> mask_a, mask_a_staging, mask_b, mask_b_staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_R8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                       mask_a, mask_a_staging) ||
+        !small_texture(path, g.device.Get(), DXGI_FORMAT_R8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                       mask_b, mask_b_staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=mask_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> mask_rtv_a, mask_rtv_b;
+    ComPtr<ID3D11ShaderResourceView> mask_srv_a, mask_srv_b;
+    hr = g.device->CreateRenderTargetView(mask_a.Get(), nullptr, mask_rtv_a.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateRenderTargetView(mask_b.Get(), nullptr,
+                                              mask_rtv_b.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateShaderResourceView(mask_a.Get(), nullptr,
+                                                mask_srv_a.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateShaderResourceView(mask_b.Get(), nullptr,
+                                                mask_srv_b.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=mask_view_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+
+    D3D11_BLEND_DESC comp_blend_desc{};
+    comp_blend_desc.RenderTarget[0].BlendEnable = TRUE;
+    comp_blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    comp_blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    comp_blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    comp_blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    comp_blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    comp_blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    comp_blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11BlendState> comp_blend;
+    hr = g.device->CreateBlendState(&comp_blend_desc, comp_blend.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=comp_blend_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_SAMPLER_DESC samp_desc{};
+    samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    samp_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp_desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    samp_desc.MaxLOD = D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> samp;
+    hr = g.device->CreateSamplerState(&samp_desc, samp.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=sampler_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const D3D11_RECT full_scissor = {0, 0, kVbSize, kVbSize};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+    // Each primitive's slot inside the atlas, as a scissor rectangle.
+    const D3D11_RECT slots[3] = {D3D11_RECT{0, 0, 85, kVbSize},
+                                 D3D11_RECT{85, 0, 170, kVbSize},
+                                 D3D11_RECT{170, 0, kVbSize, kVbSize}};
+
+    D3D11_VIEWPORT vp{};
+    vp.Width = static_cast<FLOAT>(kVbSize);
+    vp.Height = static_cast<FLOAT>(kVbSize);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    g.context->RSSetViewports(1, &vp);
+
+    int items = 0;
+    int failed = 0;
+    auto judge = [&](const char* item, int expect_mask, auto&& body) {
+        ++items;
+        body();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        const PixelStats a = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[0]);
+        const PixelStats b = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[1]);
+        const PixelStats c = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[2]);
+        const bool ok = a.dark > kVbMinDark && b.dark > kVbMinDark && c.dark > kVbMinDark;
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s a_dark=%d b_dark=%d c_dark=%d reason=%s\n", path,
+            item, ok ? "PASS" : "FAIL", a.dark, b.dark, c.dark,
+            ok ? "ok" : "region_empty");
+    };
+
+    auto bind_draw_target = [&] {
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+    };
+
+    // Write one primitive's coverage into its own atlas slot.
+    auto write_coverage = [&](ID3D11RenderTargetView* mask_rtv, int slot) {
+        g.context->OMSetRenderTargets(1, &mask_rtv, nullptr);
+        g.context->RSSetScissorRects(1, &slots[slot]);
+        g.context->PSSetShader(cover_ps.Get(), nullptr, 0);
+        g.context->OMSetBlendState(nullptr, blend_factor, 0xffffffff);
+        g.context->DrawIndexed(6, 0, 0);
+    };
+
+    // Composite one atlas slot onto the colour target, scissored to that slot so
+    // a lost coverage write leaves its region white instead of being masked by a
+    // neighbouring slot.
+    auto composite = [&](ID3D11ShaderResourceView* mask_srv, int slot) {
+        ID3D11RenderTargetView* rtvs = rtv.Get();
+        g.context->OMSetRenderTargets(1, &rtvs, nullptr);
+        g.context->RSSetScissorRects(1, &slots[slot]);
+        g.context->PSSetShader(comp_ps.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* srvs = mask_srv;
+        g.context->PSSetShaderResources(0, 1, &srvs);
+        ID3D11SamplerState* samps = samp.Get();
+        g.context->PSSetSamplers(0, 1, &samps);
+        g.context->OMSetBlendState(comp_blend.Get(), blend_factor, 0xffffffff);
+        g.context->DrawIndexed(6, 0, 0);
+        ID3D11ShaderResourceView* none = nullptr;
+        g.context->PSSetShaderResources(0, 1, &none);
+    };
+
+    // Composite the whole atlas in one draw: every slot lands at once.
+    auto composite_all = [&](ID3D11ShaderResourceView* mask_srv) {
+        ID3D11RenderTargetView* rtvs = rtv.Get();
+        g.context->OMSetRenderTargets(1, &rtvs, nullptr);
+        g.context->RSSetScissorRects(1, &full_scissor);
+        g.context->PSSetShader(comp_ps.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* srvs = mask_srv;
+        g.context->PSSetShaderResources(0, 1, &srvs);
+        ID3D11SamplerState* samps = samp.Get();
+        g.context->PSSetSamplers(0, 1, &samps);
+        g.context->OMSetBlendState(comp_blend.Get(), blend_factor, 0xffffffff);
+        g.context->DrawIndexed(6, 0, 0);
+        ID3D11ShaderResourceView* none = nullptr;
+        g.context->PSSetShaderResources(0, 1, &none);
+    };
+
+    judge("shared_mask_no_clear_per_prim", 7, [&] {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->ClearRenderTargetView(mask_rtv_a.Get(), zero);
+        bind_draw_target();
+        for (int i = 0; i < 3; ++i) {
+            write_coverage(mask_rtv_a.Get(), i);
+            composite(mask_srv_a.Get(), i);
+        }
+    });
+
+    judge("shared_mask_clear_per_prim", 7, [&] {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        bind_draw_target();
+        for (int i = 0; i < 3; ++i) {
+            g.context->ClearRenderTargetView(mask_rtv_a.Get(), zero);
+            write_coverage(mask_rtv_a.Get(), i);
+            composite(mask_srv_a.Get(), i);
+        }
+    });
+
+    judge("shared_mask_single_composite", 7, [&] {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->ClearRenderTargetView(mask_rtv_a.Get(), zero);
+        bind_draw_target();
+        for (int i = 0; i < 3; ++i) write_coverage(mask_rtv_a.Get(), i);
+        composite_all(mask_srv_a.Get());
+    });
+
+    judge("ping_pong_no_clear_per_prim", 7, [&] {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->ClearRenderTargetView(mask_rtv_a.Get(), zero);
+        g.context->ClearRenderTargetView(mask_rtv_b.Get(), zero);
+        bind_draw_target();
+        ID3D11RenderTargetView* rtvs[2] = {mask_rtv_a.Get(), mask_rtv_b.Get()};
+        ID3D11ShaderResourceView* srvs[2] = {mask_srv_a.Get(), mask_srv_b.Get()};
+        for (int i = 0; i < 3; ++i) {
+            write_coverage(rtvs[i % 2], i);
+            composite(srvs[i % 2], i);
+        }
+    });
+
+    judge("shared_mask_no_clear_flush_between", 7, [&] {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->ClearRenderTargetView(mask_rtv_a.Get(), zero);
+        bind_draw_target();
+        for (int i = 0; i < 3; ++i) {
+            write_coverage(mask_rtv_a.Get(), i);
+            composite(mask_srv_a.Get(), i);
+            g.context->Flush();
+        }
+    });
+
+    judge("shared_mask_no_clear_two_prims", 3, [&] {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->ClearRenderTargetView(mask_rtv_a.Get(), zero);
+        bind_draw_target();
+        for (int i = 0; i < 2; ++i) {
+            write_coverage(mask_rtv_a.Get(), i);
+            composite(mask_srv_a.Get(), i);
+        }
+    });
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+
 
 
 
@@ -13874,6 +14233,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "discard-per-prim") return run_discard_per_prim(warp, debug_layer);
     if (mode == "deferred-per-prim") return run_deferred_per_prim(warp, debug_layer);
     if (mode == "cb-map-vs") return run_cb_map_vs(warp, debug_layer);
+    if (mode == "atlas-hazard") return run_atlas_hazard(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -14127,6 +14487,8 @@ int wmain(int argc, wchar_t** argv) {
             } else if (value == L"deferred-per-prim") {
                 modes.push_back("deferred-per-prim");
             } else if (value == L"cb-map-vs") {
+            } else if (value == L"atlas-hazard") {
+                modes.push_back("atlas-hazard");
                 modes.push_back("cb-map-vs");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
