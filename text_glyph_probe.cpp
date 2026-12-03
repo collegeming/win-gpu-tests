@@ -1359,9 +1359,9 @@ static HRESULT STDMETHODCALLTYPE trace_create_deferred(ID3D11Device* self, UINT 
 }
 
 // Hook CreateDeferredContext so a deferred context D2D creates gets the same
-// draw trace. The slot is located by the same canary probe; the context index
-// of CreateDeferredContext in this build sits ten entries before the public
-// header index, mirroring the Draw/DrawIndexed shift (22/23 -> 12/13).
+// draw trace. GetFeatureLevel takes no arguments and has no side effects, so it
+// locates the device vtable shift; CreateDeferredContext then uses the same
+// shift as Draw/DrawIndexed do on the context vtable.
 static void install_device_trace(ID3D11Device* dev) {
     if (!dev) return;
     void*** obj = reinterpret_cast<void***>(dev);
@@ -1370,9 +1370,6 @@ static void install_device_trace(ID3D11Device* dev) {
     for (int i = 0; i < 256; ++i) copy[i] = orig[i];
     *obj = copy;
 
-    // GetFeatureLevel takes no arguments and has no side effects, so it is a
-    // safe probe for the device vtable layout. Its public index is 36; the
-    // difference gives the offset to apply to CreateDeferredContext (26).
     int feature_slot = -1;
     for (int i = 20; i <= 45; ++i) {
         void* saved = copy[i];
@@ -1384,20 +1381,21 @@ static void install_device_trace(ID3D11Device* dev) {
     }
     const int slot = (feature_slot >= 0) ? feature_slot - 36 + 26 : -1;
     out("TRACE device feature_slot=%d deferred_slot=%d\n", feature_slot, slot);
-    unsigned hits = 0;
+
     if (slot >= 0) {
         void* saved = copy[slot];
         copy[slot] = reinterpret_cast<void*>(&canary_slot);
         g_canary_hits = 0;
         ID3D11DeviceContext* tmp = nullptr;
         dev->CreateDeferredContext(0, &tmp);
-        hits = g_canary_hits;
+        const unsigned hits = g_canary_hits;
         copy[slot] = saved;
         if (tmp) tmp->Release();
         out("TRACE device create_deferred_hits=%u\n", hits);
         if (hits) {
-        g_orig_create_deferred = reinterpret_cast<CreateDeferredContextFn>(saved);
-        copy[slot] = reinterpret_cast<void*>(&trace_create_deferred);
+            g_orig_create_deferred = reinterpret_cast<CreateDeferredContextFn>(saved);
+            copy[slot] = reinterpret_cast<void*>(&trace_create_deferred);
+        }
     }
 }
 
