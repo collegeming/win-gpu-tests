@@ -1557,6 +1557,180 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// Instanced-rect probe: the batch shape D2D uses for per-primitive AA (one unit
+// quad, one rect per instance, one DrawIndexedInstanced per batch) with no D2D
+// involved at all. If this reproduces the d2d-batch loss, the defect is in the
+// per-instance vertex path, not in D2D.
+const char* kInstRectVsSource =
+    "struct VSIn { float2 pos : POSITION; };\n"
+    "struct VSInst { float4 rect : INSTANCE; };\n"
+    "float4 main(VSIn i, VSInst inst) : SV_POSITION {\n"
+    "    float2 px = lerp(inst.rect.xy, inst.rect.zw, i.pos);\n"
+    "    float2 ndc = float2(px.x / 256.0f - 1.0f, 1.0f - px.y / 64.0f);\n"
+    "    return float4(ndc, 0.0f, 1.0f);\n"
+    "}\n";
+
+int run_inst_rect(bool warp, bool debug_layer) {
+    const char* path = "inst-rect";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob;
+    ComPtr<ID3DBlob> ps_blob;
+    const char* used_vs = nullptr;
+    const char* used_ps = nullptr;
+    HRESULT hr = a8_compile(path, "inst_vs", kInstRectVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used_vs);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "inst_ps", kQuadPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used_ps);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                      nullptr, vs.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(),
+                                         nullptr, ps.GetAddressOf());
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_INPUT_ELEMENT_DESC elems[2]{};
+        elems[0].SemanticName = "POSITION";
+        elems[0].Format = DXGI_FORMAT_R32G32_FLOAT;
+        elems[0].InputSlot = 0;
+        elems[0].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+        elems[1].SemanticName = "INSTANCE";
+        elems[1].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        elems[1].InputSlot = 1;
+        elems[1].InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA;
+        elems[1].InstanceDataStepRate = 1;
+        hr = g.device->CreateInputLayout(elems, 2, vs_blob->GetBufferPointer(),
+                                         vs_blob->GetBufferSize(), layout.GetAddressOf());
+    }
+    out("MODE=%s stage=shader_objects hr=0x%08lx vs_profile=%s ps_profile=%s\n", path,
+        static_cast<unsigned long>(hr), used_vs ? used_vs : "-", used_ps ? used_ps : "-");
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    const float quad[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    const unsigned short indices[6] = {0, 1, 2, 2, 1, 3};
+    const float rects[3][4] = {{8.0f, 8.0f, 72.0f, 72.0f},
+                               {80.0f, 8.0f, 144.0f, 72.0f},
+                               {152.0f, 8.0f, 216.0f, 72.0f}};
+
+    D3D11_BUFFER_DESC bd{};
+    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    bd.ByteWidth = sizeof(quad);
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = quad;
+    ComPtr<ID3D11Buffer> vb;
+    ComPtr<ID3D11Buffer> ib;
+    ComPtr<ID3D11Buffer> inst;
+    hr = g.device->CreateBuffer(&bd, &init, vb.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        bd.ByteWidth = sizeof(indices);
+        init.pSysMem = indices;
+        hr = g.device->CreateBuffer(&bd, &init, ib.GetAddressOf());
+    }
+    if (SUCCEEDED(hr)) {
+        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        bd.ByteWidth = sizeof(rects);
+        init.pSysMem = rects;
+        hr = g.device->CreateBuffer(&bd, &init, inst.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    Target t;
+    if (!target_create(path, g, warp, t)) return 2;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(t.tex.Get(), nullptr, rtv.GetAddressOf());
+    out("MODE=%s stage=create_rtv hr=0x%08lx\n", path, static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed\n", path);
+        return 2;
+    }
+
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    D3D11_VIEWPORT vp{};
+    vp.Width = static_cast<float>(kWidth);
+    vp.Height = static_cast<float>(kHeight);
+    vp.MaxDepth = 1.0f;
+    g.context->ClearRenderTargetView(rtv.Get(), white);
+    ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
+    g.context->OMSetRenderTargets(1, rtvs, nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(layout.Get());
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+    ID3D11Buffer* vbs[2] = {vb.Get(), inst.Get()};
+    UINT strides[2] = {8, 16};
+    UINT offsets[2] = {0, 0};
+    g.context->IASetVertexBuffers(0, 2, vbs, strides, offsets);
+    g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->DrawIndexedInstanced(6, 3, 0, 0, 0);
+    g.context->Flush();
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (!target_map(path, g, t, mapped)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=map_read_failed\n", path);
+        return 2;
+    }
+    const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
+    const int pitch = static_cast<int>(mapped.RowPitch);
+    dump_ppm("inst_rect_three", base, pitch, kWidth, kHeight);
+
+    int items = 0;
+    int failed = 0;
+    const RECT regions[3] = {RECT{4, 4, 76, 76}, RECT{76, 4, 148, 76},
+                             RECT{148, 4, 220, 76}};
+    for (int i = 0; i < 3; ++i) {
+        char item[32];
+        char extra[128];
+        _snprintf_s(item, sizeof(item), _TRUNCATE, "inst_%c", 'a' + i);
+        _snprintf_s(extra, sizeof(extra), _TRUNCATE,
+                    " case=inst_rect_three instances=3 stride=16 slot=1 region=%d,%d,%d,%d",
+                    static_cast<int>(regions[i].left), static_cast<int>(regions[i].top),
+                    static_cast<int>(regions[i].right), static_cast<int>(regions[i].bottom));
+        const unsigned long long before = g_failures;
+        print_ink_item(path, item, extra,
+                       analyze(base, pitch, kWidth, kHeight, regions[i]));
+        ++items;
+        if (g_failures != before) ++failed;
+    }
+    g.context->Unmap(t.staging.Get(), 0);
+
+    out("MODE=%s SUMMARY items=%d failed=%d instances=3 draw=DrawIndexedInstanced\n", path,
+        items, failed);
+    return failed ? 2 : 0;
+}
+
 // Item 2: one glyph draw per text antialias mode, each on its own texture.
 int run_dwrite_offscreen(bool warp, bool debug_layer) {
     const char* path = "dwrite-offscreen";
@@ -11932,6 +12106,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "srv-offset") return run_srv_offset(warp, debug_layer);
     if (mode == "cb-offset") return run_cb_offset(warp, debug_layer);
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
+    if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
     if (mode == "dwrite-offscreen") return run_dwrite_offscreen(warp, debug_layer);
     if (mode == "bitmap-brush") return run_bitmap_brush(warp, debug_layer);
@@ -12116,6 +12291,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("d2d-primitives");
             } else if (value == L"d2d-batch") {
                 modes.push_back("d2d-batch");
+            } else if (value == L"inst-rect") {
+                modes.push_back("inst-rect");
             } else if (value == L"dwrite-offscreen") {
                 modes.push_back("dwrite-offscreen");
             } else if (value == L"bitmap-brush") {
