@@ -1340,22 +1340,38 @@ static void install_device_trace(ID3D11Device* dev) {
     for (int i = 0; i < 256; ++i) copy[i] = orig[i];
     *obj = copy;
 
-    const int slot = 16;
-    void* saved = copy[slot];
-    copy[slot] = reinterpret_cast<void*>(&canary_slot);
-    g_canary_hits = 0;
-    ID3D11DeviceContext* tmp = nullptr;
-    out("TRACE device probe slot=%d\n", slot);
-    dev->CreateDeferredContext(0, &tmp);
-    const unsigned hits = g_canary_hits;
-    copy[slot] = saved;
-    if (tmp) tmp->Release();
-    out("TRACE device create_deferred_slot=%d hits=%u\n", slot, hits);
-    if (hits) {
+    // GetFeatureLevel takes no arguments and has no side effects, so it is a
+    // safe probe for the device vtable layout. Its public index is 36; the
+    // difference gives the offset to apply to CreateDeferredContext (26).
+    int feature_slot = -1;
+    for (int i = 20; i <= 45; ++i) {
+        void* saved = copy[i];
+        copy[i] = reinterpret_cast<void*>(&canary_slot);
+        g_canary_hits = 0;
+        dev->GetFeatureLevel();
+        copy[i] = saved;
+        if (g_canary_hits) { feature_slot = i; break; }
+    }
+    const int slot = (feature_slot >= 0) ? feature_slot - 36 + 26 : -1;
+    out("TRACE device feature_slot=%d deferred_slot=%d\n", feature_slot, slot);
+    unsigned hits = 0;
+    if (slot >= 0) {
+        void* saved = copy[slot];
+        copy[slot] = reinterpret_cast<void*>(&canary_slot);
+        g_canary_hits = 0;
+        ID3D11DeviceContext* tmp = nullptr;
+        dev->CreateDeferredContext(0, &tmp);
+        hits = g_canary_hits;
+        copy[slot] = saved;
+        if (tmp) tmp->Release();
+        out("TRACE device create_deferred_hits=%u\n", hits);
+        if (hits) {
         g_orig_create_deferred = reinterpret_cast<CreateDeferredContextFn>(saved);
         copy[slot] = reinterpret_cast<void*>(&trace_create_deferred);
     }
+    }
 }
+    if (hits) {
 
 int run_d2d_batch(bool warp, bool debug_layer) {
     const char* path = "d2d-batch";
