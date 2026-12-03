@@ -1322,8 +1322,7 @@ static CreateDeferredContextFn g_orig_create_deferred = nullptr;
 static HRESULT STDMETHODCALLTYPE trace_create_deferred(ID3D11Device* self, UINT flags,
                                                        ID3D11DeviceContext** pp) {
     const HRESULT hr = g_orig_create_deferred(self, flags, pp);
-    out("TRACE deferred hr=0x%08lx ctx=%p
-", static_cast<unsigned long>(hr),
+    out("TRACE deferred hr=0x%08lx ctx=%p\n", static_cast<unsigned long>(hr),
         (SUCCEEDED(hr) && pp) ? static_cast<void*>(*pp) : nullptr);
     if (SUCCEEDED(hr) && pp && *pp) install_draw_trace(*pp);
     return hr;
