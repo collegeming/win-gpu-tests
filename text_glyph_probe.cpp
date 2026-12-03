@@ -1207,49 +1207,85 @@ int run_d2d_primitives(bool warp, bool debug_layer) {
 // how many primitives share one BeginDraw/EndDraw pair and in what order, so a
 // dropped later primitive shows as missing ink in its own region while the
 // earlier region stays full.
-// Draw tracing for D2D: the immediate context vtable (and the ID3D11DeviceContext1
-// vtable if it is a separate object) is copied and the Draw / DrawIndexed slots
-// are replaced with trampolines that log and forward. This shows exactly how
+// Draw tracing for D2D: every interface the context answers QI for (base and
+// ID3D11DeviceContext1..4) gets its vtable copied with the Draw / DrawIndexed
+// slots replaced by trampolines that log and forward. This shows exactly how
 // many draws a D2D batch issues and with what counts, without touching D2D.
 constexpr int kVtblCopySlots = 128;
 constexpr int kVtblDrawIndexed = 22;
 constexpr int kVtblDraw = 23;
+constexpr int kMaxTracedIfaces = 6;
 
 typedef void(STDMETHODCALLTYPE* DrawIndexedFn)(ID3D11DeviceContext*, UINT, UINT, INT);
 typedef void(STDMETHODCALLTYPE* DrawFn)(ID3D11DeviceContext*, UINT, UINT);
 
 static unsigned g_trace_seq = 0;
-static DrawIndexedFn g_orig_draw_indexed = nullptr;
-static DrawFn g_orig_draw = nullptr;
-static void** g_trace_vtbl = nullptr;
+static unsigned g_trace_draws = 0;
+static void** g_traced_vt[kMaxTracedIfaces] = {nullptr};
+static DrawIndexedFn g_traced_orig_di[kMaxTracedIfaces] = {nullptr};
+static DrawFn g_traced_orig_d[kMaxTracedIfaces] = {nullptr};
+
+static int trace_slot(void* self) {
+    void** vt = *reinterpret_cast<void***>(self);
+    for (int i = 0; i < kMaxTracedIfaces; ++i) {
+        if (g_traced_vt[i] == vt) return i;
+    }
+    return -1;
+}
 
 static void STDMETHODCALLTYPE trace_draw_indexed(ID3D11DeviceContext* self, UINT count,
                                                  UINT start, INT base) {
     ++g_trace_seq;
-    out("TRACE draw seq=%u kind=DrawIndexed indices=%u start=%u base=%d\n", g_trace_seq,
-        count, start, base);
-    g_orig_draw_indexed(self, count, start, base);
+    ++g_trace_draws;
+    const int slot = trace_slot(self);
+    out("TRACE draw seq=%u kind=DrawIndexed indices=%u start=%u base=%d iface=%d\n",
+        g_trace_seq, count, start, base, slot);
+    if (slot >= 0 && g_traced_orig_di[slot]) {
+        g_traced_orig_di[slot](self, count, start, base);
+    }
 }
 
 static void STDMETHODCALLTYPE trace_draw(ID3D11DeviceContext* self, UINT count, UINT start) {
     ++g_trace_seq;
-    out("TRACE draw seq=%u kind=Draw vertices=%u start=%u\n", g_trace_seq, count, start);
-    g_orig_draw(self, count, start);
+    ++g_trace_draws;
+    const int slot = trace_slot(self);
+    out("TRACE draw seq=%u kind=Draw vertices=%u start=%u iface=%d\n", g_trace_seq, count,
+        start, slot);
+    if (slot >= 0 && g_traced_orig_d[slot]) g_traced_orig_d[slot](self, count, start);
+}
+
+static void patch_context_vtable(void* iface, int slot) {
+    if (!iface || slot < 0 || slot >= kMaxTracedIfaces) return;
+    if (trace_slot(iface) >= 0) return;
+    void** orig = *reinterpret_cast<void***>(iface);
+    void** copy = new void*[kVtblCopySlots];
+    for (int i = 0; i < kVtblCopySlots; ++i) copy[i] = orig[i];
+    g_traced_orig_di[slot] = reinterpret_cast<DrawIndexedFn>(copy[kVtblDrawIndexed]);
+    g_traced_orig_d[slot] = reinterpret_cast<DrawFn>(copy[kVtblDraw]);
+    copy[kVtblDrawIndexed] = reinterpret_cast<void*>(&trace_draw_indexed);
+    copy[kVtblDraw] = reinterpret_cast<void*>(&trace_draw);
+    *reinterpret_cast<void***>(iface) = copy;
+    g_traced_vt[slot] = copy;
+    out("TRACE patched iface=%d vtable=%p\n", slot, static_cast<void*>(orig));
 }
 
 static void install_draw_trace(ID3D11DeviceContext* ctx) {
-    if (!ctx || g_trace_vtbl) return;
-    void** orig = *reinterpret_cast<void***>(ctx);
-    void** copy = new void*[kVtblCopySlots];
-    for (int i = 0; i < kVtblCopySlots; ++i) copy[i] = orig[i];
-    g_orig_draw_indexed = reinterpret_cast<DrawIndexedFn>(copy[kVtblDrawIndexed]);
-    g_orig_draw = reinterpret_cast<DrawFn>(copy[kVtblDraw]);
-    copy[kVtblDrawIndexed] = reinterpret_cast<void*>(&trace_draw_indexed);
-    copy[kVtblDraw] = reinterpret_cast<void*>(&trace_draw);
-    *reinterpret_cast<void***>(ctx) = copy;
-    g_trace_vtbl = copy;
-    out("TRACE installed base_vtable=%p draw_indexed=%p draw=%p\n",
-        static_cast<void*>(orig), copy[kVtblDrawIndexed], copy[kVtblDraw]);
+    if (!ctx) return;
+    patch_context_vtable(ctx, 0);
+    const IID* ids[4] = {&__uuidof(ID3D11DeviceContext1), &__uuidof(ID3D11DeviceContext2),
+                         &__uuidof(ID3D11DeviceContext3), &__uuidof(ID3D11DeviceContext4)};
+    int next = 1;
+    for (int i = 0; i < 4 && next < kMaxTracedIfaces; ++i) {
+        IUnknown* p = nullptr;
+        const HRESULT qhr = ctx->QueryInterface(*ids[i], reinterpret_cast<void**>(&p));
+        out("TRACE qi ctx%d hr=0x%08lx ptr=%p base=%p\n", i + 1,
+            static_cast<unsigned long>(qhr), static_cast<void*>(p),
+            static_cast<void*>(ctx));
+        if (SUCCEEDED(qhr) && p) {
+            patch_context_vtable(p, next++);
+            p->Release();
+        }
+    }
 }
 
 int run_d2d_batch(bool warp, bool debug_layer) {
