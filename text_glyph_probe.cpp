@@ -5737,8 +5737,10 @@ int run_dyn_rename(bool warp, bool debug_layer) {
     g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.context->PSSetShader(ps.Get(), nullptr, 0);
 
+    // Big enough for both halves: the offset and index cases fill it with
+    // kQuad4TwoRanges and then draw from byte offset 0 and 4*stride.
     ComPtr<ID3D11Buffer> vb_a;
-    if (!create_buffer(path, g.device.Get(), nullptr, sizeof(kQuad4Left),
+    if (!create_buffer(path, g.device.Get(), nullptr, sizeof(kQuad4TwoRanges),
                        D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DYNAMIC, vb_a)) {
         ++g_failures;
         out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
