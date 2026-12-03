@@ -7312,27 +7312,27 @@ int run_texarray_mask(bool warp, bool debug_layer) {
     gpu_adapter(path, g.device.Get());
 
     const char* kUnormStatic =
-        "Texture2D g_slices : register(t0);\n"
+        "Texture2DArray g_slices : register(t0);\n"
         "float4 main() : SV_Target {\n"
         "    float f = g_slices.Load(int4(0, 0, 0, 0)).r;\n"
         "    return float4(f, f, f, 1.0f);\n"
         "}\n";
     const char* kUnormDynamic =
-        "Texture2D g_slices : register(t0);\n"
+        "Texture2DArray g_slices : register(t0);\n"
         "cbuffer Slice : register(b0) { uint g_index; };\n"
         "float4 main() : SV_Target {\n"
         "    float f = g_slices.Load(int4(0, 0, g_index, 0)).r;\n"
         "    return float4(f, f, f, 1.0f);\n"
         "}\n";
     const char* kUintStatic =
-        "Texture2D<uint> g_slices : register(t0);\n"
+        "Texture2DArray<uint> g_slices : register(t0);\n"
         "float4 main() : SV_Target {\n"
         "    uint v = g_slices.Load(int4(0, 0, 0, 0));\n"
         "    float f = float(v) / 255.0f;\n"
         "    return float4(f, f, f, 1.0f);\n"
         "}\n";
     const char* kUintDynamic =
-        "Texture2D<uint> g_slices : register(t0);\n"
+        "Texture2DArray<uint> g_slices : register(t0);\n"
         "cbuffer Slice : register(b0) { uint g_index; };\n"
         "float4 main() : SV_Target {\n"
         "    uint v = g_slices.Load(int4(0, 0, g_index, 0));\n"
@@ -7440,8 +7440,15 @@ int run_texarray_mask(bool warp, bool debug_layer) {
         out("MODE=%s stage=create_array name=%s fmt=%s array=8 hr=0x%08lx\n", path, name,
             fmt_name(fmt), static_cast<unsigned long>(h));
         if (FAILED(h)) return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC svd{};
+        svd.Format = fmt;
+        svd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        svd.Texture2DArray.MostDetailedMip = 0;
+        svd.Texture2DArray.MipLevels = 1;
+        svd.Texture2DArray.FirstArraySlice = 0;
+        svd.Texture2DArray.ArraySize = 8;
         const HRESULT h2 =
-            g.device->CreateShaderResourceView(arr.Get(), nullptr, srv.GetAddressOf());
+            g.device->CreateShaderResourceView(arr.Get(), &svd, srv.GetAddressOf());
         out("MODE=%s stage=create_array_srv name=%s hr=0x%08lx\n", path, name,
             static_cast<unsigned long>(h2));
         return SUCCEEDED(h2);
