@@ -1226,6 +1226,8 @@ static DrawIndexedFn g_traced_orig_di[kMaxTracedIfaces] = {nullptr};
 static DrawFn g_traced_orig_d[kMaxTracedIfaces] = {nullptr};
 static volatile unsigned g_canary_hits = 0;
 
+constexpr int kCloneSlots = 200;
+
 static void canary_slot() { ++g_canary_hits; }
 
 static int trace_slot(void* self) {
@@ -1260,8 +1262,10 @@ static void STDMETHODCALLTYPE trace_draw(ID3D11DeviceContext* self, UINT count, 
 // Copy the interface vtable so the original stays untouched for other users.
 static void** clone_vtable(ID3D11DeviceContext* ctx) {
     void** orig = *reinterpret_cast<void***>(ctx);
-    void** copy = new void*[128];
-    for (int i = 0; i < 128; ++i) copy[i] = orig[i];
+    // ID3D11DeviceContext4 has more than 128 entries; a short copy made D2D
+    // call past the end of the clone and crash while creating its target.
+    void** copy = new void*[kCloneSlots];
+    for (int i = 0; i < kCloneSlots; ++i) copy[i] = orig[i];
     *reinterpret_cast<void***>(ctx) = copy;
     return copy;
 }
