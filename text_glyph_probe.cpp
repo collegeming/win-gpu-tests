@@ -9848,6 +9848,323 @@ int run_aa_pipeline(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// Stencil is the one fixed-function stage no earlier mode ever touched: the
+// probe suite has no depth-stencil texture, no depth-stencil state and no
+// StencilRef anywhere, so a driver that mishandles any of them looks correct.
+// A stencil test that rejects a primitive drops it whole -- the area keeps the
+// clear colour, with no partial coverage and no AA edge -- which is exactly the
+// shape of the reported "every second primitive is missing".
+//
+// Geometry comes from a vertex buffer with one quad per slot, selected by
+// StartVertexLocation, so no constant buffer is bound and the known
+// SetConstantBuffers1 window bug cannot leak into these measurements.
+//
+// The design also avoids needing a per-slot stencil fill, because filling would
+// need the very per-draw state update under test. Instead the stencil buffer is
+// cleared to one value everywhere and each draw asks for a reference that either
+// matches or does not:
+//
+//   clear stencil = 1, func = EQUAL
+//   draw i in slot i, ref = (even ? 1 : 2)  ->  even slots paint, odd stay clear
+//   draw i in slot i, ref = (even ? 2 : 1)  ->  odd slots paint, even stay clear
+//
+// The two cases must give opposite patterns. If the reference update is dropped,
+// both cases collapse to one pattern and one of them fails. The control binds
+// ref = 1 for every draw and must paint every slot, which proves the slots are
+// reachable and the readback honest.
+constexpr int kStencilSlots = 5;
+
+// kStencilSlots quads side by side, four vertices each, six indices each.
+const float kStencilQuads[] = {
+    -1.0f, -1.0f, -1.0f, 1.0f, -0.6f, -1.0f, -0.6f, 1.0f,   // slot 0
+    -0.6f, -1.0f, -0.6f, 1.0f, -0.2f, -1.0f, -0.2f, 1.0f,   // slot 1
+    -0.2f, -1.0f, -0.2f, 1.0f,  0.2f, -1.0f,  0.2f, 1.0f,   // slot 2
+     0.2f, -1.0f,  0.2f, 1.0f,  0.6f, -1.0f,  0.6f, 1.0f,   // slot 3
+     0.6f, -1.0f,  0.6f, 1.0f,  1.0f, -1.0f,  1.0f, 1.0f,   // slot 4
+};
+
+int run_stencil_batch(bool warp, bool debug_layer) {
+    const char* path = "stencil-batch";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "st_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "st_ps", kQuadPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n",
+            path, static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(),
+                                     layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_TEXTURE2D_DESC ds_desc{};
+    ds_desc.Width = static_cast<UINT>(kVbSize);
+    ds_desc.Height = static_cast<UINT>(kVbSize);
+    ds_desc.MipLevels = 1;
+    ds_desc.ArraySize = 1;
+    ds_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    ds_desc.SampleDesc.Count = 1;
+    ds_desc.Usage = D3D11_USAGE_DEFAULT;
+    ds_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    ComPtr<ID3D11Texture2D> ds_tex;
+    hr = g.device->CreateTexture2D(&ds_desc, nullptr, ds_tex.GetAddressOf());
+    out("MODE=%s stage=create_depth_stencil fmt=D24S8 hr=0x%08lx\n", path,
+        static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=depth_stencil_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11DepthStencilView> dsv;
+    hr = g.device->CreateDepthStencilView(ds_tex.Get(), nullptr, dsv.GetAddressOf());
+    out("MODE=%s stage=create_dsv hr=0x%08lx\n", path,
+        static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=dsv_create_failed\n", path);
+        return 2;
+    }
+
+    // Depth off, stencil on, compare EQUAL against the cleared value, no writes:
+    // a draw either passes everywhere in its own rectangle or is dropped whole.
+    D3D11_DEPTH_STENCIL_DESC ds_on{};
+    ds_on.DepthEnable = FALSE;
+    ds_on.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    ds_on.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    ds_on.StencilEnable = TRUE;
+    ds_on.StencilReadMask = 0xFF;
+    ds_on.StencilWriteMask = 0x00;
+    ds_on.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
+    ds_on.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+    ds_on.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
+    ds_on.FrontFace.StencilFunc = D3D11_COMPARISON_EQUAL;
+    ds_on.BackFace = ds_on.FrontFace;
+    ComPtr<ID3D11DepthStencilState> ds_equal;
+    hr = g.device->CreateDepthStencilState(&ds_on, ds_equal.GetAddressOf());
+    out("MODE=%s stage=create_ds_state name=equal hr=0x%08lx\n", path,
+        static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=ds_state_create_failed\n", path);
+        return 2;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC ds_never = ds_on;
+    ds_never.FrontFace.StencilFunc = D3D11_COMPARISON_NEVER;
+    ds_never.BackFace.StencilFunc = D3D11_COMPARISON_NEVER;
+    ComPtr<ID3D11DepthStencilState> ds_never_state;
+    hr = g.device->CreateDepthStencilState(&ds_never, ds_never_state.GetAddressOf());
+    out("MODE=%s stage=create_ds_state name=never hr=0x%08lx\n", path,
+        static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=ds_state_create_failed\n", path);
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb;
+    if (!create_buffer(path, g.device.Get(), kStencilQuads, sizeof(kStencilQuads),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    int items = 0;
+    int failed = 0;
+    // expect_mask bit i set means slot i must carry ink. Draw i uses
+    // StartVertexLocation i*4, so draw order and slot order are the same.
+    auto judge = [&](const char* item, unsigned expect_mask, auto&& draws) {
+        ++items;
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        // Stencil cleared to 1: the EQUAL reference that matches is 1.
+        g.context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_STENCIL, 1.0f, 1);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
+        draws();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                          staging.Get(), kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        bool ok = true;
+        unsigned seen_mask = 0;
+        const int y = kVbSize / 2;
+        for (int i = 0; i < kStencilSlots; ++i) {
+            const int center = (kVbSize * (2 * i + 1)) / (2 * kStencilSlots);
+            const size_t off = static_cast<size_t>(y) *
+                                   static_cast<size_t>(back.pitch) +
+                               static_cast<size_t>(center) * 4u;
+            const int b = back.bytes[off + 0];
+            const int gv = back.bytes[off + 1];
+            const int r = back.bytes[off + 2];
+            const bool inked = !(r > 250 && gv > 250 && b > 250);
+            if (inked) seen_mask |= 1u << i;
+            const bool want = (expect_mask & (1u << i)) != 0;
+            if (inked != want) ok = false;
+            out("MODE=%s ITEM=%s SLOT=%d expect=%s got=%s rgb=%d,%d,%d %s\n", path,
+                item, i, want ? "ink" : "clear", inked ? "ink" : "clear", r, gv, b,
+                inked == want ? "" : "<-- mismatch");
+        }
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s reason=%s expect_mask=0x%02x seen_mask=0x%02x\n",
+            path, item, ok ? "PASS" : "FAIL",
+            ok ? "ok" : "stencil_ref_or_state_ignored", expect_mask, seen_mask);
+    };
+
+    auto draw_slot = [&](int i) { g.context->Draw(6, static_cast<UINT>(i) * 4); };
+
+    // Control: every draw asks for the reference that matches the clear value, so
+    // every slot must paint. If this fails, the slots or the readback are wrong
+    // and the cases below would mean nothing.
+    judge("ref_one_all", 0x1Fu, [&] {
+        g.context->OMSetDepthStencilState(ds_equal.Get(), 1);
+        for (int i = 0; i < kStencilSlots; ++i) draw_slot(i);
+    });
+
+    // The pair that must be opposites. Slots are fixed per draw, so the reference
+    // alone decides which ones survive.
+    judge("ref_alternate_even", 0x15u, [&] {  // slots 0,2,4
+        for (int i = 0; i < kStencilSlots; ++i) {
+            g.context->OMSetDepthStencilState(ds_equal.Get(),
+                                              (i % 2 == 0) ? 1u : 2u);
+            draw_slot(i);
+        }
+    });
+
+    judge("ref_alternate_odd", 0x0Au, [&] {  // slots 1,3
+        for (int i = 0; i < kStencilSlots; ++i) {
+            g.context->OMSetDepthStencilState(ds_equal.Get(),
+                                              (i % 2 == 0) ? 2u : 1u);
+            draw_slot(i);
+        }
+    });
+
+    judge("ref_alternate_flush_between", 0x15u, [&] {
+        for (int i = 0; i < kStencilSlots; ++i) {
+            g.context->OMSetDepthStencilState(ds_equal.Get(),
+                                              (i % 2 == 0) ? 1u : 2u);
+            draw_slot(i);
+            g.context->Flush();
+        }
+    });
+
+    // State objects alternating instead of the reference: EQUAL passes, NEVER
+    // cannot. Same expected pattern as ref_alternate_even.
+    judge("state_alternate_even", 0x15u, [&] {
+        for (int i = 0; i < kStencilSlots; ++i) {
+            ID3D11DepthStencilState* st =
+                (i % 2 == 0) ? ds_equal.Get() : ds_never_state.Get();
+            g.context->OMSetDepthStencilState(st, 1);
+            draw_slot(i);
+        }
+    });
+
+    // Stencil write then test: REPLACE the cleared 1 with 3 in slot 0, then the
+    // following draw in slot 1 asks for 1 and must still pass, which shows the
+    // write stayed inside its own rectangle.
+    judge("write_then_test_neighbour", 0x03u, [&] {
+        D3D11_DEPTH_STENCIL_DESC ds_replace = ds_on;
+        ds_replace.StencilWriteMask = 0xFF;
+        ds_replace.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
+        ds_replace.FrontFace.StencilPassOp = D3D11_STENCIL_OP_REPLACE;
+        ds_replace.BackFace = ds_replace.FrontFace;
+        ComPtr<ID3D11DepthStencilState> ds_rep;
+        if (FAILED(g.device->CreateDepthStencilState(&ds_replace,
+                                                     ds_rep.GetAddressOf()))) {
+            out("MODE=%s ITEM=write_then_test_neighbour stage=ds_replace_failed\n",
+                path);
+            return;
+        }
+        g.context->OMSetDepthStencilState(ds_rep.Get(), 3);
+        draw_slot(0);   // writes stencil 3 into slot 0
+        g.context->OMSetDepthStencilState(ds_equal.Get(), 1);
+        draw_slot(1);   // slot 1 still holds 1 -> paints
+    });
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+
 int run_dyn_rename(bool warp, bool debug_layer) {
     const char* path = "dyn-rename";    Gpu g;
     if (!gpu_create(path, warp, debug_layer, g)) {
@@ -15120,6 +15437,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "color-trail") return run_color_trail(warp, debug_layer);
     if (mode == "blend-batch") return run_blend_batch(warp, debug_layer);
     if (mode == "cb-window-batch") return run_cb_window_batch(warp, debug_layer);
+    if (mode == "stencil-batch") return run_stencil_batch(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -15382,6 +15700,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("blend-batch");
             } else if (value == L"cb-window-batch") {
                 modes.push_back("cb-window-batch");
+            } else if (value == L"stencil-batch") {
+                modes.push_back("stencil-batch");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
