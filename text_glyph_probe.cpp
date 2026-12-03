@@ -1212,9 +1212,9 @@ int run_d2d_primitives(bool warp, bool debug_layer) {
 // slots replaced by trampolines that log and forward. This shows exactly how
 // many draws a D2D batch issues and with what counts, without touching D2D.
 constexpr int kVtblCopySlots = 128;
-constexpr int kVtblDrawIndexed = 22;
-constexpr int kVtblDraw = 23;
 constexpr int kMaxTracedIfaces = 6;
+constexpr int kSlotScanFirst = 7;
+constexpr int kSlotScanLast = 40;
 
 typedef void(STDMETHODCALLTYPE* DrawIndexedFn)(ID3D11DeviceContext*, UINT, UINT, INT);
 typedef void(STDMETHODCALLTYPE* DrawFn)(ID3D11DeviceContext*, UINT, UINT);
@@ -1224,6 +1224,9 @@ static unsigned g_trace_draws = 0;
 static void** g_traced_vt[kMaxTracedIfaces] = {nullptr};
 static DrawIndexedFn g_traced_orig_di[kMaxTracedIfaces] = {nullptr};
 static DrawFn g_traced_orig_d[kMaxTracedIfaces] = {nullptr};
+static volatile unsigned g_canary_hits = 0;
+
+static void canary_slot() { ++g_canary_hits; }
 
 static int trace_slot(void* self) {
     void** vt = *reinterpret_cast<void***>(self);
@@ -1254,36 +1257,57 @@ static void STDMETHODCALLTYPE trace_draw(ID3D11DeviceContext* self, UINT count, 
     if (slot >= 0 && g_traced_orig_d[slot]) g_traced_orig_d[slot](self, count, start);
 }
 
-static void patch_context_vtable(void* iface, int slot) {
-    if (!iface || slot < 0 || slot >= kMaxTracedIfaces) return;
-    if (trace_slot(iface) >= 0) return;
-    void** orig = *reinterpret_cast<void***>(iface);
-    void** copy = new void*[kVtblCopySlots];
-    for (int i = 0; i < kVtblCopySlots; ++i) copy[i] = orig[i];
-    g_traced_orig_di[slot] = reinterpret_cast<DrawIndexedFn>(copy[kVtblDrawIndexed]);
-    g_traced_orig_d[slot] = reinterpret_cast<DrawFn>(copy[kVtblDraw]);
-    copy[kVtblDrawIndexed] = reinterpret_cast<void*>(&trace_draw_indexed);
-    copy[kVtblDraw] = reinterpret_cast<void*>(&trace_draw);
-    *reinterpret_cast<void***>(iface) = copy;
-    g_traced_vt[slot] = copy;
-    out("TRACE patched iface=%d vtable=%p\n", slot, static_cast<void*>(orig));
+// Copy the interface vtable so the original stays untouched for other users.
+static void** clone_vtable(ID3D11DeviceContext* ctx) {
+    void** orig = *reinterpret_cast<void***>(ctx);
+    void** copy = new void*[128];
+    for (int i = 0; i < 128; ++i) copy[i] = orig[i];
+    *reinterpret_cast<void***>(ctx) = copy;
+    return copy;
+}
+
+// Put a no-op into one slot, call a known draw method, and see whether the call
+// arrived. A slot that is not that draw method is never reached, so the scan
+// cannot crash and cannot confuse one method with another.
+static int discover_slot(void** copy, ID3D11DeviceContext* ctx, bool indexed) {
+    for (int i = kSlotScanFirst; i <= kSlotScanLast; ++i) {
+        void* orig = copy[i];
+        copy[i] = reinterpret_cast<void*>(&canary_slot);
+        g_canary_hits = 0;
+        if (indexed) ctx->DrawIndexed(0, 0, 0);
+        else         ctx->Draw(0, 0);
+        copy[i] = orig;
+        if (g_canary_hits) return i;
+    }
+    return -1;
 }
 
 static void install_draw_trace(ID3D11DeviceContext* ctx) {
     if (!ctx) return;
-    patch_context_vtable(ctx, 0);
-    const IID* ids[1] = {&__uuidof(ID3D11DeviceContext1)};
-    int next = 1;
-    for (int i = 0; i < 1 && next < kMaxTracedIfaces; ++i) {
-        IUnknown* p = nullptr;
-        const HRESULT qhr = ctx->QueryInterface(*ids[i], reinterpret_cast<void**>(&p));
-        out("TRACE qi ctx1 hr=0x%08lx ptr=%p base=%p\n",
-            static_cast<unsigned long>(qhr), static_cast<void*>(p),
-            static_cast<void*>(ctx));
-        if (SUCCEEDED(qhr) && p) {
-            patch_context_vtable(p, next++);
-            p->Release();
-        }
+    void** copy = clone_vtable(ctx);
+    const int idx_di = discover_slot(copy, ctx, true);
+    const int idx_d = discover_slot(copy, ctx, false);
+    out("TRACE slots draw_indexed=%d draw=%d\n", idx_di, idx_d);
+
+    unsigned cross = 0;
+    if (idx_d >= 0) {
+        void* orig = copy[idx_d];
+        copy[idx_d] = reinterpret_cast<void*>(&canary_slot);
+        g_canary_hits = 0;
+        ctx->DrawIndexed(0, 0, 0);
+        cross = g_canary_hits;
+        copy[idx_d] = orig;
+    }
+    out("TRACE slots cross_draw_via_drawindexed=%u\n", cross);
+
+    g_traced_vt[0] = copy;
+    if (idx_di >= 0) {
+        g_traced_orig_di[0] = reinterpret_cast<DrawIndexedFn>(copy[idx_di]);
+        copy[idx_di] = reinterpret_cast<void*>(&trace_draw_indexed);
+    }
+    if (idx_d >= 0) {
+        g_traced_orig_d[0] = reinterpret_cast<DrawFn>(copy[idx_d]);
+        copy[idx_d] = reinterpret_cast<void*>(&trace_draw);
     }
 }
 
