@@ -1347,9 +1347,9 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     // batch. Two fills lost the second; three fills lost the second but kept
     // the third. Four and five fills separate "every second primitive of a
     // pair" from "the second of a two-primitive batch".
-    const RECT five_regions[5] = {RECT{4, 4, 76, 76}, RECT{76, 4, 148, 76},
-                                  RECT{148, 4, 220, 76}, RECT{220, 4, 292, 76},
-                                  RECT{292, 4, 364, 76}};
+    const RECT batch_regions[6] = {RECT{4, 4, 76, 76}, RECT{76, 4, 148, 76},
+                                   RECT{148, 4, 220, 76}, RECT{220, 4, 292, 76},
+                                   RECT{292, 4, 364, 76}, RECT{364, 4, 436, 76}};
     auto fills_case = [&](const char* name, int count, bool flush_between,
                           bool aliased) {
         Target t;
@@ -1394,13 +1394,13 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             _snprintf_s(item, sizeof(item), _TRUNCATE, "fill_%c", 'a' + i);
             _snprintf_s(extra, sizeof(extra), _TRUNCATE,
                         " case=%s region=%d,%d,%d,%d", name,
-                        static_cast<int>(five_regions[i].left),
-                        static_cast<int>(five_regions[i].top),
-                        static_cast<int>(five_regions[i].right),
-                        static_cast<int>(five_regions[i].bottom));
+                        static_cast<int>(batch_regions[i].left),
+                        static_cast<int>(batch_regions[i].top),
+                        static_cast<int>(batch_regions[i].right),
+                        static_cast<int>(batch_regions[i].bottom));
             const unsigned long long before = g_failures;
             print_ink_item(path, item, extra,
-                           analyze(base, pitch, kWidth, kHeight, five_regions[i]));
+                           analyze(base, pitch, kWidth, kHeight, batch_regions[i]));
             ++items;
             if (g_failures != before) ++failed;
         }
@@ -1409,8 +1409,43 @@ int run_d2d_batch(bool warp, bool debug_layer) {
 
     fills_case("four_fills_one_batch", 4, false, false);
     fills_case("five_fills_one_batch", 5, false, false);
+    fills_case("six_fills_one_batch", 6, false, false);
     fills_case("three_fills_flush_between", 3, true, false);
     fills_case("three_fills_aliased", 3, false, true);
+
+    // Case 13: four rects drawn in reverse order (D, C, B, A). Separates
+    // "every second draw in the batch is dropped" (then B and D show up) from
+    // "these screen positions are dropped" (then A and C show up again).
+    case_run(
+        "four_fills_reverse_order",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(224.0f, 8.0f, 288.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(152.0f, 8.0f, 216.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=four_fills_reverse_order stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", batch_regions[0]}, {"fill_b", batch_regions[1]},
+         {"fill_c", batch_regions[2]}, {"fill_d", batch_regions[3]}});
+
+    // Case 14: two rects stacked vertically (same x, different y). Tells a
+    // horizontal-coordinate effect apart from a per-draw effect.
+    case_run(
+        "two_fills_vertical",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 4.0f, 72.0f, 58.0f), black);
+            rt->FillRectangle(D2D1::RectF(8.0f, 62.0f, 72.0f, 116.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_vertical stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", RECT{4, 2, 76, 60}}, {"fill_b", RECT{4, 60, 76, 120}}});
 
     // Case 10: same three rects drawn in reverse order. Tells "every second
     // draw is lost" (order based) apart from "these positions are lost"
@@ -3457,6 +3492,8 @@ int finish_text_item(const char* path, const char* item, const char* extra, Gpu&
     const PixelStats s = analyze(static_cast<const uint8_t*>(mapped.pData),
                                  static_cast<int>(mapped.RowPitch), kWidth, kHeight,
                                  text_rect());
+    dump_ppm(item, static_cast<const uint8_t*>(mapped.pData),
+             static_cast<int>(mapped.RowPitch), kWidth, kHeight);
     g.context->Unmap(t.staging.Get(), 0);
     return print_glyph_item(path, item, extra, s) ? 1 : 0;
 }
