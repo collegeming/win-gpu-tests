@@ -10365,6 +10365,13 @@ int run_stencil_batch(bool warp, bool debug_layer) {
         out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
         return 2;
     }
+    ComPtr<ID3D11Buffer> st_ib;
+    if (!create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, st_ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=index_buffer_create_failed\n", path);
+        return 2;
+    }
 
     const UINT stride = 8, offset = 0;
     const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -10381,7 +10388,7 @@ int run_stencil_batch(bool warp, bool debug_layer) {
         g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
         ID3D11Buffer* vbs = vb.Get();
         g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
-        g.context->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
+        g.context->IASetIndexBuffer(st_ib.Get(), DXGI_FORMAT_R16_UINT, 0);
         draws();
         g.context->Flush();
         const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
@@ -10417,7 +10424,11 @@ int run_stencil_batch(bool warp, bool debug_layer) {
             ok ? "ok" : "stencil_ref_or_state_ignored", expect_mask, seen_mask);
     };
 
-    auto draw_slot = [&](int i) { g.context->Draw(6, static_cast<UINT>(i) * 4); };
+    // Indexed, so the six indices describe one whole quad. A plain Draw(6, 4i)
+    // would read two vertices of the next quad and paint only slivers.
+    auto draw_slot = [&](int i) {
+        g.context->DrawIndexed(6, 0, static_cast<UINT>(i) * 4);
+    };
 
     // Control: every draw asks for the reference that matches the clear value, so
     // every slot must paint. If this fails, the slots or the readback are wrong
