@@ -1162,6 +1162,164 @@ int run_d2d_primitives(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// Item 3: how many primitives survive inside one D2D batch.
+// Geometry, brush and target are identical in every case; the only variable is
+// how many primitives share one BeginDraw/EndDraw pair and in what order, so a
+// dropped later primitive shows as missing ink in its own region while the
+// earlier region stays full.
+int run_d2d_batch(bool warp, bool debug_layer) {
+    const char* path = "d2d-batch";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<IDWriteTextLayout> layout;
+    HRESULT hr = g.dwrite->CreateTextLayout(kText, kTextLen, g.format.Get(),
+                                            512.0f - 224.0f, 112.0f, &layout);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s stage=dwrite_create_layout hr=0x%08lx RESULT=FAIL\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    const RECT reg_a{4, 4, 76, 76};
+    const RECT reg_b{76, 4, 148, 76};
+    const RECT reg_c{148, 4, 220, 76};
+    const RECT reg_text{220, 4, 508, 124};
+
+    int items = 0;
+    int failed = 0;
+    auto case_run = [&](const char* name, auto&& body,
+                        std::initializer_list<std::pair<const char*, RECT>> regions) {
+        Target t;
+        if (!target_create(path, g, warp, t)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s CASE=%s RESULT=FAIL reason=target_create_failed\n", path, name);
+            return;
+        }
+        ComPtr<ID2D1SolidColorBrush> black;
+        hr = t.rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &black);
+        if (FAILED(hr)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s CASE=%s RESULT=FAIL reason=solid_brush_failed hr=0x%08lx\n", path,
+                name, static_cast<unsigned long>(hr));
+            return;
+        }
+        body(t.rt, black.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (!target_map(path, g, t, mapped)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s CASE=%s RESULT=FAIL reason=map_read_failed\n", path, name);
+            return;
+        }
+        const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
+        const int pitch = static_cast<int>(mapped.RowPitch);
+        char extra[128];
+        for (const auto& region : regions) {
+            _snprintf_s(extra, sizeof(extra), _TRUNCATE,
+                        " case=%s region=%d,%d,%d,%d", name,
+                        static_cast<int>(region.second.left),
+                        static_cast<int>(region.second.top),
+                        static_cast<int>(region.second.right),
+                        static_cast<int>(region.second.bottom));
+            const unsigned long long before = g_failures;
+            print_ink_item(path, region.first, extra,
+                           analyze(base, pitch, kWidth, kHeight, region.second));
+            ++items;
+            if (g_failures != before) ++failed;
+        }
+        g.context->Unmap(t.staging.Get(), 0);
+    };
+
+    // Case 1: two filled rects in one batch.
+    case_run(
+        "two_fills_one_batch",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_one_batch stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}});
+
+    // Case 2: three filled rects in one batch.
+    case_run(
+        "three_fills_one_batch",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(152.0f, 8.0f, 216.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=three_fills_one_batch stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}, {"fill_c", reg_c}});
+
+    // Case 3: the same two rects, one per batch.
+    case_run(
+        "two_fills_two_batches",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            const HRESULT first = hr;
+            rt->BeginDraw();
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_two_batches stage=end_draw first=0x%08lx"
+                " second=0x%08lx\n", path, static_cast<unsigned long>(first),
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}});
+
+    // Case 4: rect then glyphs in one batch (the d2d-primitives shape).
+    case_run(
+        "fill_then_text_one_batch",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black,
+                               D2D1_DRAW_TEXT_OPTIONS_NONE);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=fill_then_text_one_batch stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"text_after_fill", reg_text}});
+
+    // Case 5: glyphs then rect in one batch (order swapped).
+    case_run(
+        "text_then_fill_one_batch",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black,
+                               D2D1_DRAW_TEXT_OPTIONS_NONE);
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=text_then_fill_one_batch stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"text_before_fill", reg_text}, {"fill_a", reg_a}});
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
 // Item 2: one glyph draw per text antialias mode, each on its own texture.
 int run_dwrite_offscreen(bool warp, bool debug_layer) {
     const char* path = "dwrite-offscreen";
@@ -10503,6 +10661,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "int-attribs") return run_int_attribs(warp, debug_layer);
     if (mode == "srv-offset") return run_srv_offset(warp, debug_layer);
     if (mode == "cb-offset") return run_cb_offset(warp, debug_layer);
+    if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
     if (mode == "dwrite-offscreen") return run_dwrite_offscreen(warp, debug_layer);
     if (mode == "bitmap-brush") return run_bitmap_brush(warp, debug_layer);
@@ -10519,6 +10678,8 @@ void usage() {
         "  --mode full       same as no arguments (default)\n"
         "  --mode d2d-primitives  geometry fill + 1px stroke + glyphs in one\n"
         "                    target and one readback, judged per item\n"
+        "  --mode d2d-batch   how many primitives survive one BeginDraw/EndDraw\n"
+        "                    pair: 2 fills, 3 fills, 2 batches, fill+text both ways\n"
         "  --mode dwrite-offscreen  glyphs under cleartype/grayscale/aliased,\n"
         "                    each on its own texture and readback\n"
         "  --mode bitmap-brush  1x1 known-colour bitmap brush + DrawBitmap,\n"
