@@ -5658,6 +5658,184 @@ void report_vb_item(const char* path, const char* item, const SmallRead& back,
 // newer vertices: it lands where the later one belongs and its own half stays
 // empty. The cases below vary only how many Maps happen and whether a Flush
 // separates them, so a dropped left/right half names the mechanism.
+// ---------------------------------------------------------------------------
+// v11: the D2D atlas geometry shape
+// ---------------------------------------------------------------------------
+// D2D keeps one vertex buffer holding many quads and one index buffer, then
+// issues one indexed draw per primitive with a base vertex that steps through
+// the buffer. d2d-batch showed a three-rectangle batch keeping the first and
+// third but losing the second, which no plain Draw/offset case reproduces, so
+// these cases use exactly that shape: three quads at a third of the target
+// each, one shared vertex buffer, and the four ways to select the quad.
+const float kThirds[] = {
+    // quad 0: x -1.0 .. -0.3333
+    -1.0f, -1.0f, -1.0f, 1.0f, -0.3333f, -1.0f, -0.3333f, 1.0f,
+    // quad 1: x -0.3333 .. 0.3333
+    -0.3333f, -1.0f, -0.3333f, 1.0f, 0.3333f, -1.0f, 0.3333f, 1.0f,
+    // quad 2: x 0.3333 .. 1.0
+    0.3333f, -1.0f, 0.3333f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
+};
+
+const unsigned short kIdx18[] = {0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7, 8, 9, 10, 10, 9, 11};
+
+int run_geom_batch(bool warp, bool debug_layer) {
+    const char* path = "geom-batch";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "gb_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "gb_ps", kQuadPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                      nullptr, vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kThirds, sizeof(kThirds),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx18, sizeof(kIdx18),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+
+    int items = 0;
+    int failed = 0;
+    auto judge = [&](const char* item, auto&& draws) {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        draws();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        const PixelStats a = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[0]);
+        const PixelStats b = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[1]);
+        const PixelStats c = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[2]);
+        const bool ok = a.dark > kVbMinDark && b.dark > kVbMinDark && c.dark > kVbMinDark;
+        out("MODE=%s ITEM=%s RESULT=%s left_dark=%llu mid_dark=%llu right_dark=%llu"
+            " reason=%s\n", path, item, ok ? "PASS" : "FAIL", a.dark, b.dark, c.dark,
+            ok ? "ok" : (a.dark <= kVbMinDark ? "left_missing"
+                          : (b.dark <= kVbMinDark ? "mid_missing" : "right_missing")));
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    // Control: everything in one indexed draw, 18 indices.
+    judge("one_draw_18_indices", [&]() { g.context->DrawIndexed(18, 0, 0); });
+
+    // The D2D atlas shape: six indices reused, base vertex steps the quad.
+    judge("three_draws_base_vertex", [&]() {
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->DrawIndexed(6, 0, 4);
+        g.context->DrawIndexed(6, 0, 8);
+    });
+
+    // The same selection done through the index-buffer start instead.
+    judge("three_draws_index_start", [&]() {
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->DrawIndexed(6, 6, 0);
+        g.context->DrawIndexed(6, 12, 0);
+    });
+
+    // Non-indexed control with vertex-buffer offsets.
+    judge("three_draws_vb_offsets", [&]() {
+        g.context->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
+        g.context->Draw(6, 0);
+        g.context->Draw(6, 4);
+        g.context->Draw(6, 8);
+    });
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
 int run_dyn_rename(bool warp, bool debug_layer) {
     const char* path = "dyn-rename";
     Gpu g;
@@ -10919,6 +11097,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "channel-probe") return run_channel_probe(warp, debug_layer);
     if (mode == "forced-sample") return run_forced_sample(warp, debug_layer);
     if (mode == "msaa-aa") return run_msaa_aa(warp, debug_layer);
+    if (mode == "geom-batch") return run_geom_batch(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -11152,6 +11331,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("msaa-aa");
             } else if (value == L"coverage-mask") {
                 modes.push_back("coverage-mask");
+            } else if (value == L"geom-batch") {
+                modes.push_back("geom-batch");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
