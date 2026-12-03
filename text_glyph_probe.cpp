@@ -10844,6 +10844,8 @@ int wmain(int argc, wchar_t** argv) {
                 full = true;
             } else if (value == L"d2d-primitives") {
                 modes.push_back("d2d-primitives");
+            } else if (value == L"d2d-batch") {
+                modes.push_back("d2d-batch");
             } else if (value == L"dwrite-offscreen") {
                 modes.push_back("dwrite-offscreen");
             } else if (value == L"bitmap-brush") {
