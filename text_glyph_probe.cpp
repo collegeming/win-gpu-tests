@@ -8956,6 +8956,334 @@ int run_color_trail(bool warp, bool debug_layer) {
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
+// The one combination no probe has covered yet. color-trail draws several
+// primitives per batch with per-draw constant buffers and passes, but it runs
+// with blending disabled. D2D's per-primitive AA does the opposite of nothing:
+// every primitive is a separate draw with the *same* pipeline, only the
+// constant buffer changes, and blending is ON (SRC_ALPHA / INV_SRC_ALPHA for
+// the coverage, ONE / INV_SRC_ALPHA for premultiplied). If the blend state and
+// the per-draw constant buffer interact badly, the even-numbered primitives
+// blend with a stale or zero alpha and the target keeps its clear colour --
+// exactly the observed symptom, since a primitive that blends with alpha 0 is
+// indistinguishable from one that was never drawn.
+const char* kCbRectAlphaPsSource =
+    "cbuffer R : register(b0) { float4 rect; float4 color; };\n"
+    "float4 main() : SV_Target { return float4(color.rgb, color.a); }\n";
+
+// Coverage arriving as an interpolated per-vertex attribute, which is how D2D
+// carries the antialiasing of a widened triangle: the inner corners get 1.0 and
+// the outer rim gets 0.0, and the hardware interpolates the rest.
+const char* kCoverVsSource =
+    "struct VSIn { float2 pos : POSITION; float cov : TEXCOORD0; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float cov : TEXCOORD0; };\n"
+    "VSOut main(VSIn i) {\n"
+    "    VSOut o;\n"
+    "    o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    o.cov = i.cov;\n"
+    "    return o;\n"
+    "}\n";
+
+const char* kCoverPsSource =
+    "cbuffer R : register(b0) { float4 rect; float4 color; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float cov : TEXCOORD0; };\n"
+    "float4 main(VSOut i) : SV_Target { return float4(color.rgb, color.a * i.cov); }\n";
+
+int run_blend_batch(bool warp, bool debug_layer) {
+    const char* path = "blend-batch";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob, ps_alpha_blob, cover_vs_blob, cover_ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "bb_vs", kCbRectVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "bb_ps", kCbRectPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "bb_ps_alpha", kCbRectAlphaPsSource, "ps_5_0", "ps_4_0",
+                        ps_alpha_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "bb_cover_vs", kCoverVsSource, "vs_5_0", "vs_4_0",
+                        cover_vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "bb_cover_ps", kCoverPsSource, "ps_5_0", "ps_4_0",
+                        cover_ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11VertexShader> vs, cover_vs;
+    ComPtr<ID3D11PixelShader> ps, ps_alpha, cover_ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateVertexShader(cover_vs_blob->GetBufferPointer(),
+                                          cover_vs_blob->GetBufferSize(), nullptr,
+                                          cover_vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_alpha_blob->GetBufferPointer(),
+                                         ps_alpha_blob->GetBufferSize(), nullptr,
+                                         ps_alpha.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(cover_ps_blob->GetBufferPointer(),
+                                         cover_ps_blob->GetBufferSize(), nullptr,
+                                         cover_ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC pos_elem{};
+    pos_elem.SemanticName = "POSITION";
+    pos_elem.SemanticIndex = 0;
+    pos_elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    pos_elem.InputSlot = 0;
+    pos_elem.AlignedByteOffset = 0;
+    pos_elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout, cover_layout;
+    hr = g.device->CreateInputLayout(&pos_elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    D3D11_INPUT_ELEMENT_DESC cover_elems[2] = {pos_elem, pos_elem};
+    cover_elems[1].SemanticName = "TEXCOORD";
+    cover_elems[1].Format = DXGI_FORMAT_R32_FLOAT;
+    cover_elems[1].AlignedByteOffset = 8;
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateInputLayout(cover_elems, 2,
+                                         cover_vs_blob->GetBufferPointer(),
+                                         cover_vs_blob->GetBufferSize(),
+                                         cover_layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    // Three blend states: off, straight alpha, premultiplied.
+    auto make_blend = [&](bool enable, D3D11_BLEND src, D3D11_BLEND dst,
+                          ComPtr<ID3D11BlendState>& state) {
+        D3D11_BLEND_DESC desc{};
+        desc.RenderTarget[0].BlendEnable = enable ? TRUE : FALSE;
+        desc.RenderTarget[0].SrcBlend = src;
+        desc.RenderTarget[0].DestBlend = dst;
+        desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        return SUCCEEDED(g.device->CreateBlendState(&desc, state.GetAddressOf()));
+    };
+    ComPtr<ID3D11BlendState> blend_off, blend_alpha, blend_premult;
+    if (!make_blend(false, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, blend_off) ||
+        !make_blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, blend_alpha) ||
+        !make_blend(true, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, blend_premult)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+
+    // Rasterizer and viewport come from small_pipeline; blending is set per case.
+    ComPtr<ID3D11Buffer> vb, ib, cover_vb, cover_ib;
+    if (!create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    // The coverage quad: four vertices, position plus a coverage attribute.
+    const float cover_quad[4 * 3] = {
+        -1.0f, -1.0f, 1.0f,
+        -1.0f, 1.0f, 1.0f,
+        1.0f, -1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f,
+    };
+    if (!create_buffer(path, g.device.Get(), cover_quad, sizeof(cover_quad),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, cover_vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, cover_ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=cover_buffer_create_failed\n", path);
+        return 2;
+    }
+
+    CbRect init{};
+    ComPtr<ID3D11Buffer> cb_dyn;
+    if (!create_buffer(path, g.device.Get(), nullptr, sizeof(init),
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb_dyn)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=cb_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const UINT cover_stride = 12;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ID3D11Buffer* cbs = cb_dyn.Get();
+
+    struct Slot {
+        int x0, x1, center;
+    };
+    Slot slots[5];
+    auto make_slots = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            const int x0 = (kVbSize * i) / count;
+            const int x1 = (kVbSize * (i + 1)) / count;
+            slots[i] = Slot{x0, x1, (x0 + x1) / 2};
+        }
+    };
+
+    // Every primitive: its own slot, its own colour, alpha 1.0 unless asked.
+    auto write_primitive = [&](int count, int i, float alpha, bool flush_between) {
+        make_slots(count);
+        CbRect v{};
+        v.rect[0] = 2.0f * (static_cast<float>(slots[i].x0) / kVbSize) - 1.0f;
+        v.rect[1] = -1.0f;
+        v.rect[2] = 2.0f * (static_cast<float>(slots[i].x1) / kVbSize) - 1.0f;
+        v.rect[3] = 1.0f;
+        memcpy(v.color, kTrailColors[i].rgba, sizeof(v.color));
+        v.color[3] = alpha;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(g.context->Map(cb_dyn.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+            return;
+        memcpy(m.pData, &v, sizeof(v));
+        g.context->Unmap(cb_dyn.Get(), 0);
+        g.context->DrawIndexed(6, 0, 0);
+        if (flush_between) g.context->Flush();
+    };
+
+    int items = 0;
+    int failed = 0;
+    struct Case {
+        const char* name;
+        int count;
+        ID3D11BlendState* blend;
+        bool use_alpha_ps;
+        bool use_cover_vs;
+        float alpha;
+        bool flush_between;
+    };
+    auto judge = [&](const Case& c) {
+        ++items;
+        make_slots(c.count);
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->IASetInputLayout(c.use_cover_vs ? cover_layout.Get() : layout.Get());
+        g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11Buffer* vbs = c.use_cover_vs ? cover_vb.Get() : vb.Get();
+        const UINT this_stride = c.use_cover_vs ? cover_stride : stride;
+        g.context->IASetVertexBuffers(0, 1, &vbs, &this_stride, &offset);
+        ID3D11Buffer* ibs = c.use_cover_vs ? cover_ib.Get() : ib.Get();
+        g.context->IASetIndexBuffer(ibs, DXGI_FORMAT_R16_UINT, 0);
+        g.context->VSSetShader(c.use_cover_vs ? cover_vs.Get() : vs.Get(), nullptr, 0);
+        g.context->PSSetShader(c.use_alpha_ps ? cover_ps.Get() : ps_alpha.Get(), nullptr, 0);
+        g.context->VSSetConstantBuffers(0, 1, &cbs);
+        g.context->PSSetConstantBuffers(0, 1, &cbs);
+        g.context->OMSetBlendState(c.blend, blend_factor, 0xffffffff);
+        for (int i = 0; i < c.count; ++i)
+            write_primitive(c.count, i, c.alpha, c.flush_between);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, c.name);
+            return;
+        }
+        bool ok = true;
+        out("MODE=%s ITEM=%s TRACE count=%d alpha=%.2f blend=%s\n", path, c.name, c.count,
+            static_cast<double>(c.alpha),
+            c.blend == blend_off.Get() ? "off"
+                                       : (c.blend == blend_alpha.Get() ? "src_alpha"
+                                                                       : "premult"));
+        for (int i = 0; i < c.count; ++i) {
+            const int y = kVbSize / 2;
+            const size_t off = static_cast<size_t>(y) * static_cast<size_t>(back.pitch) +
+                               static_cast<size_t>(slots[i].center) * 4u;
+            const int b = back.bytes[off + 0];
+            const int gv = back.bytes[off + 1];
+            const int r = back.bytes[off + 2];
+            // Expected colour: the primitive's own colour, composited over the
+            // white clear colour when alpha is below one and blending is on.
+            const float a = c.blend == blend_off.Get() ? 1.0f : c.alpha;
+            const int er = static_cast<int>(
+                kTrailColors[i].rgba[0] * 255.0f * a + 255.0f * (1.0f - a) + 0.5f);
+            const int eg = static_cast<int>(
+                kTrailColors[i].rgba[1] * 255.0f * a + 255.0f * (1.0f - a) + 0.5f);
+            const int eb = static_cast<int>(
+                kTrailColors[i].rgba[2] * 255.0f * a + 255.0f * (1.0f - a) + 0.5f);
+            const bool exact = std::abs(r - er) <= 2 && std::abs(gv - eg) <= 2 &&
+                               std::abs(b - eb) <= 2;
+            if (!exact) ok = false;
+            out("MODE=%s ITEM=%s SLOT=%d expect_rgb=%d,%d,%d got_rgb=%d,%d,%d %s\n", path,
+                c.name, i, er, eg, eb, r, gv, b, exact ? "" : "<-- mismatch");
+        }
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s reason=%s\n", path, c.name, ok ? "PASS" : "FAIL",
+            ok ? "ok" : "slot_colors_wrong");
+    };
+
+    // Black / red / green / blue / grey, all at alpha 1.0: blending is enabled
+    // but mathematically an identity, so any difference from color-trail is the
+    // blend state's fault alone.
+    judge(Case{"blend_off_three", 3, blend_off.Get(), false, false, 1.0f, false});
+    judge(Case{"blend_src_alpha_three", 3, blend_alpha.Get(), false, false, 1.0f, false});
+    judge(Case{"blend_src_alpha_five", 5, blend_alpha.Get(), false, false, 1.0f, false});
+    judge(Case{"blend_premult_three", 3, blend_premult.Get(), false, false, 1.0f, false});
+    judge(Case{"blend_src_alpha_flush_three", 3, blend_alpha.Get(), false, false, 1.0f,
+               true});
+    judge(Case{"blend_src_alpha_half_three", 3, blend_alpha.Get(), false, false, 0.5f,
+               false});
+    judge(Case{"cover_vs_three", 3, blend_alpha.Get(), true, true, 1.0f, false});
+    judge(Case{"cover_vs_five", 5, blend_alpha.Get(), true, true, 1.0f, false});
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+
 
 
 
@@ -14464,6 +14792,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "cb-map-vs") return run_cb_map_vs(warp, debug_layer);
     if (mode == "atlas-hazard") return run_atlas_hazard(warp, debug_layer);
     if (mode == "color-trail") return run_color_trail(warp, debug_layer);
+    if (mode == "blend-batch") return run_blend_batch(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -14719,6 +15048,8 @@ int wmain(int argc, wchar_t** argv) {
             } else if (value == L"cb-map-vs") {
             } else if (value == L"atlas-hazard") {
             } else if (value == L"color-trail") {
+            } else if (value == L"blend-batch") {
+                modes.push_back("blend-batch");
                 modes.push_back("color-trail");
                 modes.push_back("atlas-hazard");
                 modes.push_back("cb-map-vs");
