@@ -8080,20 +8080,27 @@ int run_deferred_per_prim(bool warp, bool debug_layer) {
             g.context->ExecuteCommandList(list.Get(), FALSE);
     });
 
+    // The list only carries state; the immediate context does the drawing.
+    // RestoreContextState must be TRUE here: with FALSE the immediate context
+    // keeps its own (never set) state, so the draw has no pipeline at all and
+    // the case measures nothing. Both WARP and Mali fail it for that reason.
     judge("lists_state_then_immediate_draw", [&]() {
         for (int i = 0; i < 3; ++i) {
             set_state(deferred.Get());
             ComPtr<ID3D11CommandList> list;
             if (FAILED(deferred->FinishCommandList(FALSE, list.GetAddressOf()))) continue;
-            g.context->ExecuteCommandList(list.Get(), FALSE);
+            g.context->ExecuteCommandList(list.Get(), TRUE);
             g.context->DrawIndexed(6, 0, 4 * i);
         }
     });
 
+    // A clear inside a list, exactly like a D2D mask atlas invalidation. Only
+    // the first list clears: clearing in every list would wipe the earlier
+    // primitives, which is correct behaviour and says nothing about the driver.
     judge("three_lists_clear_inside", [&]() {
         for (int i = 0; i < 3; ++i) {
             set_state(deferred.Get());
-            deferred->ClearRenderTargetView(rtv.Get(), white);
+            if (i == 0) deferred->ClearRenderTargetView(rtv.Get(), white);
             deferred->DrawIndexed(6, 0, 4 * i);
             ComPtr<ID3D11CommandList> list;
             if (FAILED(deferred->FinishCommandList(FALSE, list.GetAddressOf()))) continue;
