@@ -8104,6 +8104,276 @@ int run_deferred_per_prim(bool warp, bool debug_layer) {
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
+// The quad position comes from a constant buffer read by the vertex shader, the
+// colour from the same buffer read by the pixel shader. D2D composites each
+// primitive this way: one Map() of a ring buffer per primitive, then a draw.
+// If an even-numbered Map() is swallowed the primitive lands on the previous
+// primitive's rectangle instead of vanishing, which is exactly the observed
+// "every second primitive is missing, missing area equals the clear colour".
+const char* kCbRectVsSource =
+    "cbuffer R : register(b0) { float4 rect; float4 color; };\n"
+    "struct VSIn { float2 pos : POSITION; };\n"
+    "float4 main(VSIn i) : SV_POSITION {\n"
+    "    float2 t = i.pos * 0.5f + 0.5f;\n"
+    "    float2 p = lerp(rect.xy, rect.zw, t);\n"
+    "    return float4(p, 0.0f, 1.0f);\n"
+    "}\n";
+
+const char* kCbRectPsSource =
+    "cbuffer R : register(b0) { float4 rect; float4 color; };\n"
+    "float4 main() : SV_Target { return float4(color.rgb, 1.0f); }\n";
+
+struct CbRect {
+    float rect[4];
+    float color[4];
+};
+
+const float kNdcThirds[3][4] = {
+    {-1.0f, -1.0f, -0.3333f, 1.0f},
+    {-0.3333f, -1.0f, 0.3333f, 1.0f},
+    {0.3333f, -1.0f, 1.0f, 1.0f},
+};
+
+int run_cb_map_vs(bool warp, bool debug_layer) {
+    const char* path = "cb-map-vs";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "cbm_vs", kCbRectVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "cbm_ps", kCbRectPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    CbRect init{};
+    memcpy(init.rect, kNdcThirds[0], sizeof(init.rect));
+    ComPtr<ID3D11Buffer> cb_default, cb_dyn_a, cb_dyn_b;
+    if (!create_buffer(path, g.device.Get(), &init, sizeof(init),
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, cb_default) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(init),
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb_dyn_a) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(init),
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb_dyn_b)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=cb_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+
+    auto make_value = [&](int i) {
+        CbRect v{};
+        memcpy(v.rect, kNdcThirds[i], sizeof(v.rect));
+        v.color[0] = 0.0f;
+        v.color[1] = 0.0f;
+        v.color[2] = 0.0f;
+        v.color[3] = 1.0f;
+        return v;
+    };
+
+    auto bind_cb = [&](ID3D11Buffer* cb) {
+        ID3D11Buffer* cbs = cb;
+        g.context->VSSetConstantBuffers(0, 1, &cbs);
+        g.context->PSSetConstantBuffers(0, 1, &cbs);
+    };
+
+    int items = 0;
+    int failed = 0;
+    auto judge = [&](const char* item, auto&& draws) {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        draws();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        const PixelStats a = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[0]);
+        const PixelStats b = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[1]);
+        const PixelStats c = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[2]);
+        const bool ok = a.dark > kVbMinDark && b.dark > kVbMinDark && c.dark > kVbMinDark;
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s a_dark=%d b_dark=%d c_dark=%d reason=%s\n", path,
+            item, ok ? "PASS" : "FAIL", a.dark, b.dark, c.dark, ok ? "ok" : "region_empty");
+    };
+
+    judge("map_discard_rebind", [&] {
+        for (int i = 0; i < 3; ++i) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const CbRect v = make_value(i);
+            if (FAILED(g.context->Map(cb_dyn_a.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+                return;
+            memcpy(m.pData, &v, sizeof(v));
+            g.context->Unmap(cb_dyn_a.Get(), 0);
+            bind_cb(cb_dyn_a.Get());
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("map_discard_bind_once", [&] {
+        bind_cb(cb_dyn_a.Get());
+        for (int i = 0; i < 3; ++i) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const CbRect v = make_value(i);
+            if (FAILED(g.context->Map(cb_dyn_a.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+                return;
+            memcpy(m.pData, &v, sizeof(v));
+            g.context->Unmap(cb_dyn_a.Get(), 0);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("map_write_rebind", [&] {
+        for (int i = 0; i < 3; ++i) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const CbRect v = make_value(i);
+            if (FAILED(g.context->Map(cb_dyn_a.Get(), 0, D3D11_MAP_WRITE, 0, &m)))
+                return;
+            memcpy(m.pData, &v, sizeof(v));
+            g.context->Unmap(cb_dyn_a.Get(), 0);
+            bind_cb(cb_dyn_a.Get());
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("update_subresource_rebind", [&] {
+        for (int i = 0; i < 3; ++i) {
+            const CbRect v = make_value(i);
+            g.context->UpdateSubresource(cb_default.Get(), 0, nullptr, &v, 0, 0);
+            bind_cb(cb_default.Get());
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("two_buffers_map_discard", [&] {
+        ID3D11Buffer* ring[2] = {cb_dyn_a.Get(), cb_dyn_b.Get()};
+        for (int i = 0; i < 3; ++i) {
+            ID3D11Buffer* cb = ring[i % 2];
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const CbRect v = make_value(i);
+            if (FAILED(g.context->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+                return;
+            memcpy(m.pData, &v, sizeof(v));
+            g.context->Unmap(cb, 0);
+            bind_cb(cb);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("map_discard_flush_between", [&] {
+        for (int i = 0; i < 3; ++i) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const CbRect v = make_value(i);
+            if (FAILED(g.context->Map(cb_dyn_a.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+                return;
+            memcpy(m.pData, &v, sizeof(v));
+            g.context->Unmap(cb_dyn_a.Get(), 0);
+            bind_cb(cb_dyn_a.Get());
+            g.context->DrawIndexed(6, 0, 0);
+            g.context->Flush();
+        }
+    });
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+
 
 
 // Mimics the shape of D2D's per-primitive AA path: every primitive costs two
@@ -13603,6 +13873,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "texarray-mask") return run_texarray_mask(warp, debug_layer);
     if (mode == "discard-per-prim") return run_discard_per_prim(warp, debug_layer);
     if (mode == "deferred-per-prim") return run_deferred_per_prim(warp, debug_layer);
+    if (mode == "cb-map-vs") return run_cb_map_vs(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -13855,6 +14126,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("discard-per-prim");
             } else if (value == L"deferred-per-prim") {
                 modes.push_back("deferred-per-prim");
+            } else if (value == L"cb-map-vs") {
+                modes.push_back("cb-map-vs");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
