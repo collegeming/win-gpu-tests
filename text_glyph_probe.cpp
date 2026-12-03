@@ -1500,6 +1500,59 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         },
         {{"fill_a", reg_a}, {"fill_b", reg_b}});
 
+    // Cases 13-15: a single rect, alone in its own batch, at the positions that
+    // disappear when batched. If these PASS the position itself is fine and the
+    // loss depends on being the 2nd/4th draw of a batch.
+    case_run(
+        "one_fill_at_b",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=one_fill_at_b stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_b", reg_b}});
+    case_run(
+        "one_fill_at_d",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(224.0f, 8.0f, 288.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=one_fill_at_d stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_d", batch_regions[3]}});
+    case_run(
+        "one_fill_at_e",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(296.0f, 8.0f, 360.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=one_fill_at_e stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_e", batch_regions[4]}});
+
+    // Case 16: three rects drawn A, C, B. Position and draw parity now disagree:
+    // parity keeps A and B, a position effect keeps A and C.
+    case_run(
+        "three_fills_mixed_order",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(152.0f, 8.0f, 216.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=three_fills_mixed_order stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}, {"fill_c", reg_c}});
+
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
