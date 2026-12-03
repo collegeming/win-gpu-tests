@@ -1251,7 +1251,7 @@ static int trace_slot(void* self) {
 
 static void emit_draw(const char* kind, unsigned count, unsigned start, int base, int slot) {
     ++g_trace_seq;
-    out("TRACE draw seq=%u kind=%s count=%u start=%u base=%d iface=%d" + B + "n",
+    out("TRACE draw seq=%u kind=%s count=%u start=%u base=%d iface=%d\n",
         g_trace_seq, kind, count, start, base, slot);
 }
 
@@ -1319,8 +1319,9 @@ static void install_draw_trace(ID3D11DeviceContext* ctx) {
     void** copy = clone_vtable(ctx);
     int idx[4];
     for (int k = 0; k < 4; ++k) idx[k] = discover_slot(copy, ctx, k);
-    out("TRACE slots draw_indexed=%d draw=%d draw_instanced=%d draw_indexed_instanced=%d"
-        + B + "n", idx[0], idx[1], idx[2], idx[3]);
+    out("TRACE slots draw_indexed=%d draw=%d draw_instanced=%d"
+        " draw_indexed_instanced=%d\n",
+        idx[0], idx[1], idx[2], idx[3]);
 
     TraceStore& st = g_traced[0];
     st.vt = copy;
