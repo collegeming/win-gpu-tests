@@ -9286,6 +9286,316 @@ int run_blend_batch(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// D2D batches several primitives into one constant buffer and gives each draw
+// its own window into it with VSSetConstantBuffers1(FirstConstant, NumConstants).
+// No earlier probe combined that window with a multi-primitive batch: cb-offset
+// measured the window alone (and found FirstConstant ignored) while color-trail
+// measured the batch alone, with one Map per draw and no window at all. The
+// combination is what the desktop actually does. A driver that ignores
+// FirstConstant makes every primitive read window 0, so every primitive lands on
+// the first primitive's rectangle with the first primitive's colour -- on screen
+// that reads as "the other primitives are missing and the area kept the clear
+// colour", which is exactly the reported symptom.
+//
+// Each window starts at float4 16*i and is 16 float4 wide (both must be
+// multiples of 16). A window holds one (rect, color) pair = 2 float4, so the
+// pair sits at the window's first two float4 and the rest of the window is zero.
+// Colours differ per slot and are read back from the centre pixel of each slot,
+// so the log names which window each draw really used.
+constexpr UINT kWindowStride = 16;  // float4 slots per window; multiple of 16
+constexpr int kMaxWindows = 5;
+
+int run_cb_window_batch(bool warp, bool debug_layer) {
+    const char* path = "cb-window-batch";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3D11DeviceContext1> ctx1;
+    HRESULT hr = g.context.As(&ctx1);
+    out("MODE=%s stage=query_context1 hr=0x%08lx present=%s\n", path,
+        static_cast<unsigned long>(hr), ctx1 ? "yes" : "no");
+    if (FAILED(hr) || !ctx1) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=context1_unavailable\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    hr = a8_compile(path, "cwb_vs", kCbRectVsSource, "vs_5_0", "vs_4_0",
+                    vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "cwb_ps", kCbRectPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n",
+            path, static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(),
+                                     layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    // (kMaxWindows - 1) * 16 float4 of lead-in plus one full window.
+    constexpr int kCbRects = (kMaxWindows - 1) * kWindowStride / 2 + kWindowStride / 2;
+    const UINT cb_bytes = static_cast<UINT>(kCbRects) * sizeof(CbRect);
+    std::vector<CbRect> values(kCbRects);
+    ComPtr<ID3D11Buffer> cb;
+    if (!create_buffer(path, g.device.Get(), values.data(), cb_bytes,
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, cb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=cb_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    struct Slot {
+        int x0, x1, center;
+    };
+    Slot slots[kMaxWindows];
+
+    // CbRect index of window i: 16 float4 per window, 2 float4 per CbRect.
+    auto window_rect = [](int i) { return i * static_cast<int>(kWindowStride) / 2; };
+
+    auto make_slots = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            const int x0 = (kVbSize * i) / count;
+            const int x1 = (kVbSize * (i + 1)) / count;
+            slots[i] = Slot{x0, x1, (x0 + x1) / 2};
+        }
+    };
+
+    auto set_pair = [&](CbRect& v, int i) {
+        v.rect[0] = 2.0f * (static_cast<float>(slots[i].x0) / kVbSize) - 1.0f;
+        v.rect[1] = -1.0f;
+        v.rect[2] = 2.0f * (static_cast<float>(slots[i].x1) / kVbSize) - 1.0f;
+        v.rect[3] = 1.0f;
+        memcpy(v.color, kTrailColors[i].rgba, sizeof(v.color));
+    };
+
+    auto fill_values = [&](int count) {
+        make_slots(count);
+        for (auto& v : values) v = CbRect{};
+        for (int i = 0; i < count; ++i)
+            set_pair(values[static_cast<size_t>(window_rect(i))], i);
+    };
+
+    auto upload = [&] {
+        g.context->UpdateSubresource(cb.Get(), 0, nullptr, values.data(), 0, 0);
+    };
+
+    auto bind_window = [&](int i) {
+        ID3D11Buffer* cbs = cb.Get();
+        const UINT first = static_cast<UINT>(i) * kWindowStride;
+        const UINT num = kWindowStride * 4u;
+        ctx1->VSSetConstantBuffers1(0, 1, &cbs, &first, &num);
+        ctx1->PSSetConstantBuffers1(0, 1, &cbs, &first, &num);
+    };
+
+    int items = 0;
+    int failed = 0;
+    // expect_slot[i] names the window whose colour slot i must show; -1 means the
+    // slot must stay at the clear colour, which is how the control below proves
+    // that a draw does not paint every slot.
+    auto judge = [&](const char* item, int count, const int* expect_slot,
+                     auto&& draws) {
+        ++items;
+        fill_values(count);
+        upload();
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        draws();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                          staging.Get(), kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        bool ok = true;
+        out("MODE=%s ITEM=%s TRACE count=%d\n", path, item, count);
+        for (int i = 0; i < count; ++i) {
+            const int y = kVbSize / 2;
+            const size_t off =
+                static_cast<size_t>(y) * static_cast<size_t>(back.pitch) +
+                static_cast<size_t>(slots[i].center) * 4u;
+            const int b = back.bytes[off + 0];
+            const int gv = back.bytes[off + 1];
+            const int r = back.bytes[off + 2];
+            const int want = expect_slot[i];
+            int wr = 255, wg = 255, wb = 255;
+            const char* want_name = "white";
+            if (want >= 0) {
+                wr = static_cast<int>(kTrailColors[want].rgba[0] * 255.0f + 0.5f);
+                wg = static_cast<int>(kTrailColors[want].rgba[1] * 255.0f + 0.5f);
+                wb = static_cast<int>(kTrailColors[want].rgba[2] * 255.0f + 0.5f);
+                want_name = kTrailColors[want].name;
+            }
+            // Name the colour actually seen so a wrong window is identifiable.
+            const char* seen = "white";
+            for (int k = 0; k < count; ++k) {
+                const int kr =
+                    static_cast<int>(kTrailColors[k].rgba[0] * 255.0f + 0.5f);
+                const int kg =
+                    static_cast<int>(kTrailColors[k].rgba[1] * 255.0f + 0.5f);
+                const int kb =
+                    static_cast<int>(kTrailColors[k].rgba[2] * 255.0f + 0.5f);
+                if (std::abs(r - kr) <= 2 && std::abs(gv - kg) <= 2 &&
+                    std::abs(b - kb) <= 2) {
+                    seen = kTrailColors[k].name;
+                    break;
+                }
+            }
+            const bool exact = std::abs(r - wr) <= 2 && std::abs(gv - wg) <= 2 &&
+                               std::abs(b - wb) <= 2;
+            if (!exact) ok = false;
+            out("MODE=%s ITEM=%s SLOT=%d window=%d expect=%s got=%s rgb=%d,%d,%d %s\n",
+                path, item, i, want, want_name, seen, r, gv, b,
+                exact ? "" : "<-- mismatch");
+        }
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s reason=%s\n", path, item,
+            ok ? "PASS" : "FAIL", ok ? "ok" : "window_ignored_or_wrong");
+    };
+
+    const int three_own[kMaxWindows] = {0, 1, 2};
+    const int four_own[kMaxWindows] = {0, 1, 2, 3};
+    const int five_own[kMaxWindows] = {0, 1, 2, 3, 4};
+    // Every draw binds window 0, whose rectangle is the first slot: only slot 0
+    // can take ink, the rest must stay white.
+    const int first_only[kMaxWindows] = {0, -1, -1};
+
+    judge("three_windows_own", 3, three_own, [&] {
+        for (int i = 0; i < 3; ++i) {
+            bind_window(i);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("five_windows_own", 5, five_own, [&] {
+        for (int i = 0; i < 5; ++i) {
+            bind_window(i);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("four_windows_own", 4, four_own, [&] {
+        for (int i = 0; i < 4; ++i) {
+            bind_window(i);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    judge("three_windows_flush_between", 3, three_own, [&] {
+        for (int i = 0; i < 3; ++i) {
+            bind_window(i);
+            g.context->DrawIndexed(6, 0, 0);
+            g.context->Flush();
+        }
+    });
+
+    judge("three_windows_all_first", 3, first_only, [&] {
+        for (int i = 0; i < 3; ++i) {
+            bind_window(0);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    // Window 0 rewritten between draws. This is how a growing D2D batch reuses
+    // its run-data window: same binding, new contents, so the driver must not
+    // serve the draw from a cached copy of the constant buffer.
+    judge("three_windows_rewrite_window0", 3, three_own, [&] {
+        for (int i = 0; i < 3; ++i) {
+            set_pair(values[0], i);
+            upload();
+            bind_window(0);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
 
 
 
@@ -14796,6 +15106,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "atlas-hazard") return run_atlas_hazard(warp, debug_layer);
     if (mode == "color-trail") return run_color_trail(warp, debug_layer);
     if (mode == "blend-batch") return run_blend_batch(warp, debug_layer);
+    if (mode == "cb-window-batch") return run_cb_window_batch(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -15049,13 +15360,15 @@ int wmain(int argc, wchar_t** argv) {
             } else if (value == L"deferred-per-prim") {
                 modes.push_back("deferred-per-prim");
             } else if (value == L"cb-map-vs") {
+                modes.push_back("cb-map-vs");
             } else if (value == L"atlas-hazard") {
+                modes.push_back("atlas-hazard");
             } else if (value == L"color-trail") {
+                modes.push_back("color-trail");
             } else if (value == L"blend-batch") {
                 modes.push_back("blend-batch");
-                modes.push_back("color-trail");
-                modes.push_back("atlas-hazard");
-                modes.push_back("cb-map-vs");
+            } else if (value == L"cb-window-batch") {
+                modes.push_back("cb-window-batch");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
