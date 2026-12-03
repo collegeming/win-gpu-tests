@@ -9305,6 +9305,333 @@ int run_blend_batch(bool warp, bool debug_layer) {
 constexpr UINT kWindowStride = 16;  // float4 slots per window; multiple of 16
 constexpr int kMaxWindows = 5;
 
+// Clean isolation of the D3D11.1 constant-buffer window.
+//
+// The earlier cb-window-batch probe sized its buffer for window 0 alone: window
+// i started at float4 16*i and asked for 64 float4, so window 1 ended exactly at
+// the end of the buffer and windows 2..4 read past it. Every case that touched
+// those windows lost the whole target, earlier good draws included, which left
+// two explanations tangled: "FirstConstant is ignored" and "the binding is out
+// of bounds and poisons the batch".
+//
+// This probe removes the ambiguity. The buffer holds kCleanWindows full windows,
+// so every binding below is in range, and each case issues exactly one draw of a
+// full-screen quad whose rectangle and colour both come from the bound window. A
+// window that never reaches the shader leaves the rectangle degenerate, so the
+// target keeps the clear colour; a window that reaches the shader paints its own
+// colour. Every window is preloaded with a distinct colour, so "read window 0
+// instead of window i" shows up as window 0's colour rather than as white.
+constexpr UINT kCleanWindows = 16;
+
+// Distinct colours, one per window, so the readback names the window the shader
+// actually read instead of only telling painted from unpainted.
+struct CleanColor {
+    const char* name;
+    float rgba[4];
+};
+const CleanColor kCleanColors[kCleanWindows] = {
+    {"black", {0.0f, 0.0f, 0.0f, 1.0f}},
+    {"red", {1.0f, 0.0f, 0.0f, 1.0f}},
+    {"green", {0.0f, 1.0f, 0.0f, 1.0f}},
+    {"blue", {0.0f, 0.0f, 1.0f, 1.0f}},
+    {"grey", {0.5f, 0.5f, 0.5f, 1.0f}},
+    {"yellow", {1.0f, 1.0f, 0.0f, 1.0f}},
+    {"cyan", {0.0f, 1.0f, 1.0f, 1.0f}},
+    {"magenta", {1.0f, 0.0f, 1.0f, 1.0f}},
+    {"orange", {1.0f, 0.5f, 0.0f, 1.0f}},
+    {"purple", {0.5f, 0.0f, 0.5f, 1.0f}},
+    {"olive", {0.5f, 0.5f, 0.0f, 1.0f}},
+    {"teal", {0.0f, 0.5f, 0.5f, 1.0f}},
+    {"navy", {0.0f, 0.0f, 0.5f, 1.0f}},
+    {"maroon", {0.5f, 0.0f, 0.0f, 1.0f}},
+    {"lime", {0.5f, 1.0f, 0.0f, 1.0f}},
+    {"sky", {0.0f, 0.5f, 1.0f, 1.0f}},
+};
+
+int run_cb_window_clean(bool warp, bool debug_layer) {
+    const char* path = "cb-window-clean";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3D11DeviceContext1> ctx1;
+    HRESULT hr = g.context.As(&ctx1);
+    out("MODE=%s stage=query_context1 hr=0x%08lx present=%s\n", path,
+        static_cast<unsigned long>(hr), ctx1 ? "yes" : "no");
+    if (FAILED(hr) || !ctx1) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=context1_unavailable\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    hr = a8_compile(path, "cwc_vs", kCbRectVsSource, "vs_5_0", "vs_4_0",
+                    vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "cwc_ps", kCbRectPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n",
+            path, static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(),
+                                     layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    // One full 16-float4 window per slot, so no binding below can run past the
+    // end of the buffer and confound the result.
+    const UINT cb_bytes = kCleanWindows * kWindowStride * 16u;
+    std::vector<CbRect> values(static_cast<size_t>(kCleanWindows) *
+                               kWindowStride / 2);
+    ComPtr<ID3D11Buffer> cb;
+    if (!create_buffer(path, g.device.Get(), values.data(), cb_bytes,
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, cb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=cb_create_failed\n", path);
+        return 2;
+    }
+    out("MODE=%s stage=cb_bytes bytes=%u windows=%u\n", path, cb_bytes,
+        kCleanWindows);
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    // CbRect index of window i: two CbRect per window, the first holding rect and
+    // the second holding colour.
+    auto rect_index = [](UINT i) { return i * kWindowStride / 2; };
+
+    auto set_rect = [&](UINT window, float x0, float x1) {
+        CbRect& v = values[rect_index(window)];
+        v.rect[0] = x0;
+        v.rect[1] = -1.0f;
+        v.rect[2] = x1;
+        v.rect[3] = 1.0f;
+        memcpy(v.color, kCleanColors[window].rgba, sizeof(v.color));
+    };
+
+    // Every window starts as a full-screen quad in its own colour, so a case that
+    // paints everything proves the binding reached the shader and a case that
+    // paints nothing proves it did not.
+    auto fill_fullscreen = [&] {
+        for (auto& v : values) v = CbRect{};
+        for (UINT i = 0; i < kCleanWindows; ++i) set_rect(i, -1.0f, 1.0f);
+    };
+
+    auto upload = [&] {
+        g.context->UpdateSubresource(cb.Get(), 0, nullptr, values.data(), 0, 0);
+    };
+
+    auto bind_window = [&](UINT first, UINT num) {
+        ID3D11Buffer* cbs = cb.Get();
+        ctx1->VSSetConstantBuffers1(0, 1, &cbs, &first, &num);
+        ctx1->PSSetConstantBuffers1(0, 1, &cbs, &first, &num);
+    };
+
+    auto bind_plain = [&] {
+        ID3D11Buffer* cbs = cb.Get();
+        g.context->VSSetConstantBuffers(0, 1, &cbs);
+        g.context->PSSetConstantBuffers(0, 1, &cbs);
+    };
+
+    int items = 0;
+    int failed = 0;
+
+    // Reads one pixel and compares it against a named colour. `white` means the
+    // draw never landed, which for a full-screen quad means the rectangle the
+    // shader read was degenerate -- the constant buffer did not reach it.
+    auto pixel_check = [&](const char* item, int x, int y, int expect_window,
+                           const SmallRead& back, bool& ok) {
+        const size_t off = static_cast<size_t>(y) *
+                               static_cast<size_t>(back.pitch) +
+                           static_cast<size_t>(x) * 4u;
+        const int b = back.bytes[off + 0];
+        const int gv = back.bytes[off + 1];
+        const int r = back.bytes[off + 2];
+        const float* want = kCleanColors[expect_window].rgba;
+        const int wr = static_cast<int>(want[0] * 255.0f + 0.5f);
+        const int wg = static_cast<int>(want[1] * 255.0f + 0.5f);
+        const int wb = static_cast<int>(want[2] * 255.0f + 0.5f);
+        const bool is_white = r > 250 && gv > 250 && b > 250;
+        const bool exact = std::abs(r - wr) <= 2 && std::abs(gv - wg) <= 2 &&
+                           std::abs(b - wb) <= 2;
+        if (!exact) ok = false;
+        out("MODE=%s ITEM=%s at=%d,%d expect=%s got=%s rgb=%d,%d,%d %s\n", path,
+            item, x, y, kCleanColors[expect_window].name,
+            is_white ? "white" : "other", r, gv, b,
+            exact ? "" : "<-- mismatch");
+    };
+
+    // One draw per case. Because the quad is full screen, the window decides both
+    // where it lands and what colour it carries, and nothing else in the case can
+    // mask a failed binding.
+    auto single = [&](const char* item, bool plain, UINT first, UINT num,
+                      int expect_window) {
+        ++items;
+        fill_fullscreen();
+        upload();
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        if (plain)
+            bind_plain();
+        else
+            bind_window(first, num);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                          staging.Get(), kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        bool ok = true;
+        pixel_check(item, kVbSize / 2, kVbSize / 2, expect_window, back, ok);
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s reason=%s first=%u num=%u plain=%s\n", path,
+            item, ok ? "PASS" : "FAIL", ok ? "ok" : "window_binding_broken", first,
+            num, plain ? "yes" : "no");
+    };
+
+    // Two draws into two halves, each with its own window. If a broken window
+    // binding also wipes what earlier draws already put down, the first half
+    // turns white and this case says so.
+    auto pair = [&](const char* item, UINT first_a, UINT first_b,
+                    int expect_a, int expect_b) {
+        ++items;
+        for (auto& v : values) v = CbRect{};
+        set_rect(first_a / kWindowStride, -1.0f, 0.0f);
+        set_rect(first_b / kWindowStride, 0.0f, 1.0f);
+        upload();
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        bind_window(first_a, kWindowStride * 4u);
+        g.context->DrawIndexed(6, 0, 0);
+        bind_window(first_b, kWindowStride * 4u);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                          staging.Get(), kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        bool ok = true;
+        pixel_check(item, kVbSize / 4, kVbSize / 2, expect_a, back, ok);
+        pixel_check(item, 3 * kVbSize / 4, kVbSize / 2, expect_b, back, ok);
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s reason=%s first_a=%u first_b=%u\n", path,
+            item, ok ? "PASS" : "FAIL", ok ? "ok" : "window_binding_broken",
+            first_a, first_b);
+    };
+
+    // Control: the plain binding the runtime would use without D3D11.1. If this
+    // ever fails, the probe itself is broken.
+    single("plain_w0", true, 0, kWindowStride * 4u, 0);
+
+    // Window 0 through the 11.1 entry point. This passed before, so a failure
+    // here would mean the entry point broke rather than the window.
+    single("window0", false, 0, kWindowStride * 4u, 0);
+
+    // In-range windows away from the start of the buffer, with a full window and
+    // with the smallest legal window.
+    single("window1_full", false, 16, 64, 1);
+    single("window1_narrow", false, 16, 16, 1);
+    single("window2_full", false, 32, 64, 2);
+    single("window4_full", false, 64, 64, 4);
+    single("window8_full", false, 128, 64, 8);
+    single("window8_narrow", false, 128, 16, 8);
+    single("window15_full", false, 240, 64, 15);
+
+    // Two windows in one batch: the shape D2D actually submits.
+    pair("pair_w0_w1", 0, 16, 0, 1);
+    pair("pair_w0_w8", 0, 128, 0, 8);
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+
 int run_cb_window_batch(bool warp, bool debug_layer) {
     const char* path = "cb-window-batch";
     Gpu g;
@@ -15437,6 +15764,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "color-trail") return run_color_trail(warp, debug_layer);
     if (mode == "blend-batch") return run_blend_batch(warp, debug_layer);
     if (mode == "cb-window-batch") return run_cb_window_batch(warp, debug_layer);
+    if (mode == "cb-window-clean") return run_cb_window_clean(warp, debug_layer);
     if (mode == "stencil-batch") return run_stencil_batch(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
@@ -15700,6 +16028,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("blend-batch");
             } else if (value == L"cb-window-batch") {
                 modes.push_back("cb-window-batch");
+            } else if (value == L"cb-window-clean") {
+                modes.push_back("cb-window-clean");
             } else if (value == L"stencil-batch") {
                 modes.push_back("stencil-batch");
             } else if (value == L"dyn-rename") {
