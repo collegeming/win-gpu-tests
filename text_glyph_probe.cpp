@@ -1218,12 +1218,23 @@ constexpr int kSlotScanLast = 40;
 
 typedef void(STDMETHODCALLTYPE* DrawIndexedFn)(ID3D11DeviceContext*, UINT, UINT, INT);
 typedef void(STDMETHODCALLTYPE* DrawFn)(ID3D11DeviceContext*, UINT, UINT);
+typedef void(STDMETHODCALLTYPE* DrawInstancedFn)(ID3D11DeviceContext*, UINT, UINT, UINT,
+                                               UINT);
+typedef void(STDMETHODCALLTYPE* DrawIndexedInstancedFn)(ID3D11DeviceContext*, UINT, UINT, UINT,
+                                                         INT, UINT);
+
+enum DrawKind { kDrawIndexed = 0, kDraw = 1, kDrawInstanced = 2, kDrawIndexedInstanced = 3 };
+
+struct TraceStore {
+    void** vt = nullptr;
+    DrawIndexedFn oi = nullptr;
+    DrawFn od = nullptr;
+    DrawInstancedFn oi_inst = nullptr;
+    DrawIndexedInstancedFn oi_indexed_inst = nullptr;
+};
 
 static unsigned g_trace_seq = 0;
-static unsigned g_trace_draws = 0;
-static void** g_traced_vt[kMaxTracedIfaces] = {nullptr};
-static DrawIndexedFn g_traced_orig_di[kMaxTracedIfaces] = {nullptr};
-static DrawFn g_traced_orig_d[kMaxTracedIfaces] = {nullptr};
+static TraceStore g_traced[kMaxTracedIfaces];
 static volatile unsigned g_canary_hits = 0;
 
 constexpr int kCloneSlots = 200;
@@ -1233,37 +1244,52 @@ static void canary_slot() { ++g_canary_hits; }
 static int trace_slot(void* self) {
     void** vt = *reinterpret_cast<void***>(self);
     for (int i = 0; i < kMaxTracedIfaces; ++i) {
-        if (g_traced_vt[i] == vt) return i;
+        if (g_traced[i].vt == vt) return i;
     }
     return -1;
 }
 
+static void emit_draw(const char* kind, unsigned count, unsigned start, int base, int slot) {
+    ++g_trace_seq;
+    out("TRACE draw seq=%u kind=%s count=%u start=%u base=%d iface=%d" + B + "n",
+        g_trace_seq, kind, count, start, base, slot);
+}
+
 static void STDMETHODCALLTYPE trace_draw_indexed(ID3D11DeviceContext* self, UINT count,
                                                  UINT start, INT base) {
-    ++g_trace_seq;
-    ++g_trace_draws;
     const int slot = trace_slot(self);
-    out("TRACE draw seq=%u kind=DrawIndexed indices=%u start=%u base=%d iface=%d\n",
-        g_trace_seq, count, start, base, slot);
-    if (slot >= 0 && g_traced_orig_di[slot]) {
-        g_traced_orig_di[slot](self, count, start, base);
-    }
+    emit_draw("DrawIndexed", count, start, base, slot);
+    if (slot >= 0 && g_traced[slot].oi) g_traced[slot].oi(self, count, start, base);
 }
 
 static void STDMETHODCALLTYPE trace_draw(ID3D11DeviceContext* self, UINT count, UINT start) {
-    ++g_trace_seq;
-    ++g_trace_draws;
     const int slot = trace_slot(self);
-    out("TRACE draw seq=%u kind=Draw vertices=%u start=%u iface=%d\n", g_trace_seq, count,
-        start, slot);
-    if (slot >= 0 && g_traced_orig_d[slot]) g_traced_orig_d[slot](self, count, start);
+    emit_draw("Draw", count, start, 0, slot);
+    if (slot >= 0 && g_traced[slot].od) g_traced[slot].od(self, count, start);
+}
+
+static void STDMETHODCALLTYPE trace_draw_instanced(ID3D11DeviceContext* self, UINT count,
+                                                   UINT inst, UINT start, UINT base) {
+    const int slot = trace_slot(self);
+    emit_draw("DrawInstanced", inst, start, base, slot);
+    if (slot >= 0 && g_traced[slot].oi_inst) {
+        g_traced[slot].oi_inst(self, count, inst, start, base);
+    }
+}
+
+static void STDMETHODCALLTYPE trace_draw_indexed_instanced(ID3D11DeviceContext* self,
+                                                            UINT count, UINT inst, UINT start,
+                                                            INT base, UINT inst_base) {
+    const int slot = trace_slot(self);
+    emit_draw("DrawIndexedInstanced", inst, start, base, slot);
+    if (slot >= 0 && g_traced[slot].oi_indexed_inst) {
+        g_traced[slot].oi_indexed_inst(self, count, inst, start, base, inst_base);
+    }
 }
 
 // Copy the interface vtable so the original stays untouched for other users.
 static void** clone_vtable(ID3D11DeviceContext* ctx) {
     void** orig = *reinterpret_cast<void***>(ctx);
-    // ID3D11DeviceContext4 has more than 128 entries; a short copy made D2D
-    // call past the end of the clone and crash while creating its target.
     void** copy = new void*[kCloneSlots];
     for (int i = 0; i < kCloneSlots; ++i) copy[i] = orig[i];
     *reinterpret_cast<void***>(ctx) = copy;
@@ -1273,14 +1299,16 @@ static void** clone_vtable(ID3D11DeviceContext* ctx) {
 // Put a no-op into one slot, call a known draw method, and see whether the call
 // arrived. A slot that is not that draw method is never reached, so the scan
 // cannot crash and cannot confuse one method with another.
-static int discover_slot(void** copy, ID3D11DeviceContext* ctx, bool indexed) {
+static int discover_slot(void** copy, ID3D11DeviceContext* ctx, int kind) {
     for (int i = kSlotScanFirst; i <= kSlotScanLast; ++i) {
-        void* orig = copy[i];
+        void* saved = copy[i];
         copy[i] = reinterpret_cast<void*>(&canary_slot);
         g_canary_hits = 0;
-        if (indexed) ctx->DrawIndexed(0, 0, 0);
-        else         ctx->Draw(0, 0);
-        copy[i] = orig;
+        if (kind == kDrawIndexed) ctx->DrawIndexed(0, 0, 0);
+        else if (kind == kDraw) ctx->Draw(0, 0);
+        else if (kind == kDrawInstanced) ctx->DrawInstanced(0, 0, 0, 0);
+        else ctx->DrawIndexedInstanced(0, 0, 0, 0, 0);
+        copy[i] = saved;
         if (g_canary_hits) return i;
     }
     return -1;
@@ -1289,29 +1317,30 @@ static int discover_slot(void** copy, ID3D11DeviceContext* ctx, bool indexed) {
 static void install_draw_trace(ID3D11DeviceContext* ctx) {
     if (!ctx) return;
     void** copy = clone_vtable(ctx);
-    const int idx_di = discover_slot(copy, ctx, true);
-    const int idx_d = discover_slot(copy, ctx, false);
-    out("TRACE slots draw_indexed=%d draw=%d\n", idx_di, idx_d);
+    int idx[4];
+    for (int k = 0; k < 4; ++k) idx[k] = discover_slot(copy, ctx, k);
+    out("TRACE slots draw_indexed=%d draw=%d draw_instanced=%d draw_indexed_instanced=%d"
+        + B + "n", idx[0], idx[1], idx[2], idx[3]);
 
-    unsigned cross = 0;
-    if (idx_d >= 0) {
-        void* orig = copy[idx_d];
-        copy[idx_d] = reinterpret_cast<void*>(&canary_slot);
-        g_canary_hits = 0;
-        ctx->DrawIndexed(0, 0, 0);
-        cross = g_canary_hits;
-        copy[idx_d] = orig;
+    TraceStore& st = g_traced[0];
+    st.vt = copy;
+    if (idx[kDrawIndexed] >= 0) {
+        st.oi = reinterpret_cast<DrawIndexedFn>(copy[idx[kDrawIndexed]]);
+        copy[idx[kDrawIndexed]] = reinterpret_cast<void*>(&trace_draw_indexed);
     }
-    out("TRACE slots cross_draw_via_drawindexed=%u\n", cross);
-
-    g_traced_vt[0] = copy;
-    if (idx_di >= 0) {
-        g_traced_orig_di[0] = reinterpret_cast<DrawIndexedFn>(copy[idx_di]);
-        copy[idx_di] = reinterpret_cast<void*>(&trace_draw_indexed);
+    if (idx[kDraw] >= 0) {
+        st.od = reinterpret_cast<DrawFn>(copy[idx[kDraw]]);
+        copy[idx[kDraw]] = reinterpret_cast<void*>(&trace_draw);
     }
-    if (idx_d >= 0) {
-        g_traced_orig_d[0] = reinterpret_cast<DrawFn>(copy[idx_d]);
-        copy[idx_d] = reinterpret_cast<void*>(&trace_draw);
+    if (idx[kDrawInstanced] >= 0) {
+        st.oi_inst = reinterpret_cast<DrawInstancedFn>(copy[idx[kDrawInstanced]]);
+        copy[idx[kDrawInstanced]] = reinterpret_cast<void*>(&trace_draw_instanced);
+    }
+    if (idx[kDrawIndexedInstanced] >= 0) {
+        st.oi_indexed_inst =
+            reinterpret_cast<DrawIndexedInstancedFn>(copy[idx[kDrawIndexedInstanced]]);
+        copy[idx[kDrawIndexedInstanced]] =
+            reinterpret_cast<void*>(&trace_draw_indexed_instanced);
     }
 }
 
@@ -1368,7 +1397,6 @@ static void install_device_trace(ID3D11Device* dev) {
         if (hits) {
         g_orig_create_deferred = reinterpret_cast<CreateDeferredContextFn>(saved);
         copy[slot] = reinterpret_cast<void*>(&trace_create_deferred);
-    }
     }
 }
 
