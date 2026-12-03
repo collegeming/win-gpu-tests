@@ -6195,6 +6195,65 @@ int run_state_per_draw(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+    // Full-screen quad drawn three times, each with the viewport limited to
+    // one third. D2D's AA composite pass maps a bounding box through the
+    // viewport, so a dropped viewport update moves the quad instead of
+    // dropping it: the previous third gets overdrawn and the current stays.
+    static const float kFullscreen4[] = {-1.0f, -1.0f, -1.0f, 1.0f,
+                                         1.0f, -1.0f, 1.0f, 1.0f};
+    ComPtr<ID3D11Buffer> vb_full;
+    if (create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                      D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb_full)) {
+        const D3D11_VIEWPORT third_view[3] = {
+            {0.0f, 0.0f, 86.0f, static_cast<FLOAT>(kVbSize), 0.0f, 1.0f},
+            {85.0f, 0.0f, 86.0f, static_cast<FLOAT>(kVbSize), 0.0f, 1.0f},
+            {170.0f, 0.0f, 86.0f, static_cast<FLOAT>(kVbSize), 0.0f, 1.0f}};
+        auto viewport_case = [&](const char* item, bool vary) {
+            g.context->ClearRenderTargetView(rtv.Get(), white);
+            g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+            ID3D11Buffer* vbs = vb_full.Get();
+            g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+            g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+            g.context->RSSetScissorRects(1, &full_scissor);
+            g.context->PSSetShader(ps_black.Get(), nullptr, 0);
+            for (int i = 0; i < 3; ++i) {
+                if (vary) g.context->RSSetViewports(1, &third_view[i]);
+                g.context->DrawIndexed(6, 0, 0);
+            }
+            g.context->Flush();
+            const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                              staging.Get(), kVbSize, 4);
+            ++items;
+            if (!back.ok) {
+                ++failed;
+                ++g_failures;
+                out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed
+", path, item);
+                return;
+            }
+            char buf[256];
+            int off = 0;
+            bool ok = true;
+            for (int i = 0; i < 3; ++i) {
+                const PixelStats s = analyze(back.bytes.data(), back.pitch, kVbSize,
+                                             kVbSize, thirds[i]);
+                const bool dark = s.dark > kVbMinDark;
+                if (!dark) ok = false;
+                off += _snprintf_s(buf + off, sizeof(buf) - off, _TRUNCATE,
+                                   "%s%c_dark=%llu", i ? " " : "", 'a' + i, s.dark);
+            }
+            out("MODE=%s ITEM=%s RESULT=%s %s reason=%s
+", path, item,
+                ok ? "PASS" : "FAIL", buf, ok ? "ok" : "third_missing");
+            if (!ok) {
+                ++failed;
+                ++g_failures;
+            }
+        };
+        viewport_case("viewport_per_draw", true);
+        viewport_case("viewport_static", false);
+    }
+
 int run_dyn_rename(bool warp, bool debug_layer) {
     const char* path = "dyn-rename";    Gpu g;
     if (!gpu_create(path, warp, debug_layer, g)) {
@@ -6814,12 +6873,11 @@ int run_mask_write_srv(bool warp, bool debug_layer) {
     int items = 0;
     int failed = 0;
 
+    // ClearRenderTargetView converts the float to the view format, so an
+    // integer view needs the numeric value here, not its bit pattern: passing
+    // 0x00010001 as a float gives a denormal that converts back to 0.
     auto clear_bits = [&](ID3D11RenderTargetView* rtv, unsigned bits) {
-        float color[4];
-        memcpy(&color[0], &bits, sizeof(bits));
-        color[1] = 0.0f;
-        color[2] = 0.0f;
-        color[3] = 0.0f;
+        const float color[4] = {static_cast<float>(bits), 0.0f, 0.0f, 0.0f};
         g.context->ClearRenderTargetView(rtv, color);
     };
 
