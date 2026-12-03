@@ -1477,9 +1477,13 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     // Patch the immediate context only after D2D created its render target:
     // D2D resolves its device during CreateDxgiSurfaceRenderTarget, and a cloned
     // vtable installed before that point makes the runtime bail out.
-    install_draw_trace(g.context.Get());
-    install_device_trace(g.device.Get());
-    {
+    // The cloned-vtable hooks are OFF by default: with them installed the D2D
+    // cases draw nothing at all even on WARP, so any "D2D bypasses this
+    // context" reading taken while they were on is an artifact of the hook.
+    // DROIDVM_TRACE_DRAW=1 turns them back on for calibration work only.
+    if (getenv("DROIDVM_TRACE_DRAW") != nullptr) {
+        install_draw_trace(g.context.Get());
+        install_device_trace(g.device.Get());
         const unsigned calib_before = g_trace_seq;
         g.context->Draw(0, 0);
         g.context->DrawIndexed(0, 0, 0);
