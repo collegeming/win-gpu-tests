@@ -946,6 +946,32 @@ bool target_map(const char* path, Gpu& g, Target& t, D3D11_MAPPED_SUBRESOURCE& m
     return SUCCEEDED(hr);
 }
 
+// Writes the mapped target as a binary PPM so the actual pixels (including
+// partial coverage) can be inspected off-device.
+void dump_ppm(const char* name, const uint8_t* base, int pitch, int width, int height) {
+    char file[512];
+    _snprintf_s(file, sizeof(file), _TRUNCATE, "C:\\Users\\USER\\d2d_%s.ppm", name);
+    FILE* fp = fopen(file, "wb");
+    if (!fp) {
+        out("MODE=d2d-batch stage=ppm_open_failed case=%s\n", name);
+        return;
+    }
+    fprintf(fp, "P6\n%d %d\n255\n", width, height);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* row = base + static_cast<size_t>(y) * static_cast<size_t>(pitch);
+        for (int x = 0; x < width; ++x) {
+            const uint8_t b = row[x * 4 + 0];
+            const uint8_t g8 = row[x * 4 + 1];
+            const uint8_t r = row[x * 4 + 2];
+            fputc(r, fp);
+            fputc(g8, fp);
+            fputc(b, fp);
+        }
+    }
+    fclose(fp);
+    out("MODE=d2d-batch stage=ppm_written case=%s file=%s\n", name, file);
+}
+
 RECT clipped(RECT r, int width, int height) {
     if (r.left < 0) r.left = 0;
     if (r.top < 0) r.top = 0;
@@ -1222,6 +1248,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         }
         const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
         const int pitch = static_cast<int>(mapped.RowPitch);
+        dump_ppm(name, base, pitch, kWidth, kHeight);
         char extra[128];
         for (const auto& region : regions) {
             _snprintf_s(extra, sizeof(extra), _TRUNCATE,
@@ -1360,6 +1387,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         }
         const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
         const int pitch = static_cast<int>(mapped.RowPitch);
+        dump_ppm(name, base, pitch, kWidth, kHeight);
         char extra[160];
         for (int i = 0; i < count; ++i) {
             char item[32];
@@ -1383,6 +1411,59 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     fills_case("five_fills_one_batch", 5, false, false);
     fills_case("three_fills_flush_between", 3, true, false);
     fills_case("three_fills_aliased", 3, false, true);
+
+    // Case 10: same three rects drawn in reverse order. Tells "every second
+    // draw is lost" (order based) apart from "these positions are lost"
+    // (position based).
+    case_run(
+        "three_fills_reverse_order",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(152.0f, 8.0f, 216.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=three_fills_reverse_order stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}, {"fill_c", reg_c}});
+
+    // Case 11: two immediately adjacent rects (no gap at all) - separates a
+    // per-primitive "empty mask bbox" theory from a position theory.
+    case_run(
+        "two_fills_adjacent",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(72.0f, 8.0f, 136.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_adjacent stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", RECT{72, 4, 144, 76}}});
+
+    // Case 12: black then mid grey. The PPM dump shows which colour actually
+    // landed where, so a colour/alpha mix-up is distinguishable from a lost
+    // primitive.
+    case_run(
+        "two_fills_black_grey",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            ComPtr<ID2D1SolidColorBrush> grey;
+            const HRESULT bhr =
+                rt->CreateSolidColorBrush(D2D1::ColorF(0.4f, 0.4f, 0.4f, 1.0f), &grey);
+            out("MODE=%s CASE=two_fills_black_grey stage=grey_brush hr=0x%08lx\n", path,
+                static_cast<unsigned long>(bhr));
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), grey.Get());
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_black_grey stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}});
 
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
