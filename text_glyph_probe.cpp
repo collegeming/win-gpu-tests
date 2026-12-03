@@ -7759,10 +7759,10 @@ int run_discard_per_prim(bool warp, bool debug_layer) {
                     g.context->ClearRenderTargetView(rtv_mask.Get(), zero4);
                     break;
                 case kDiscardView:
-                    if (ctx1) ctx1->DiscardView(rtv_mask.Get(), nullptr);
+                    if (ctx1) ctx1->DiscardView(rtv_mask.Get());
                     break;
                 case kDiscardResource:
-                    if (ctx1) ctx1->DiscardResource(mask.Get(), nullptr);
+                    if (ctx1) ctx1->DiscardResource(mask.Get());
                     break;
                 case kClearView:
                     if (ctx1)
