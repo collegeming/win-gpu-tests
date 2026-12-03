@@ -1316,6 +1316,74 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         },
         {{"text_before_fill", reg_text}, {"fill_a", reg_a}});
 
+    // Cases 6-9: how the loss scales with the number of primitives in one
+    // batch. Two fills lost the second; three fills lost the second but kept
+    // the third. Four and five fills separate "every second primitive of a
+    // pair" from "the second of a two-primitive batch".
+    const RECT five_regions[5] = {RECT{4, 4, 76, 76}, RECT{76, 4, 148, 76},
+                                  RECT{148, 4, 220, 76}, RECT{220, 4, 292, 76},
+                                  RECT{292, 4, 364, 76}};
+    auto fills_case = [&](const char* name, int count, bool flush_between,
+                          bool aliased) {
+        Target t;
+        if (!target_create(path, g, warp, t)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s CASE=%s RESULT=FAIL reason=target_create_failed\n", path, name);
+            return;
+        }
+        ComPtr<ID2D1SolidColorBrush> black;
+        hr = t.rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &black);
+        if (FAILED(hr)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s CASE=%s RESULT=FAIL reason=solid_brush_failed\n", path, name);
+            return;
+        }
+        if (aliased) t.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        t.rt->BeginDraw();
+        t.rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+        for (int i = 0; i < count; ++i) {
+            const float x = 8.0f + 72.0f * static_cast<float>(i);
+            t.rt->FillRectangle(D2D1::RectF(x, 8.0f, x + 64.0f, 72.0f), black.Get());
+            if (flush_between) t.rt->Flush();
+        }
+        hr = t.rt->EndDraw();
+        out("MODE=%s CASE=%s stage=end_draw hr=0x%08lx\n", path, name,
+            static_cast<unsigned long>(hr));
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (!target_map(path, g, t, mapped)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s CASE=%s RESULT=FAIL reason=map_read_failed\n", path, name);
+            return;
+        }
+        const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
+        const int pitch = static_cast<int>(mapped.RowPitch);
+        char extra[160];
+        for (int i = 0; i < count; ++i) {
+            char item[32];
+            _snprintf_s(item, sizeof(item), _TRUNCATE, "fill_%c", 'a' + i);
+            _snprintf_s(extra, sizeof(extra), _TRUNCATE,
+                        " case=%s region=%d,%d,%d,%d", name,
+                        static_cast<int>(five_regions[i].left),
+                        static_cast<int>(five_regions[i].top),
+                        static_cast<int>(five_regions[i].right),
+                        static_cast<int>(five_regions[i].bottom));
+            const unsigned long long before = g_failures;
+            print_ink_item(path, item, extra,
+                           analyze(base, pitch, kWidth, kHeight, five_regions[i]));
+            ++items;
+            if (g_failures != before) ++failed;
+        }
+        g.context->Unmap(t.staging.Get(), 0);
+    };
+
+    fills_case("four_fills_one_batch", 4, false, false);
+    fills_case("five_fills_one_batch", 5, false, false);
+    fills_case("three_fills_flush_between", 3, true, false);
+    fills_case("three_fills_aliased", 3, false, true);
+
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
