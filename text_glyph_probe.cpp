@@ -5598,6 +5598,8 @@ const float kQuad4TwoRanges[] = {
 };
 
 const unsigned short kIdx6[] = {0, 1, 2, 2, 1, 3};
+// The same quad shifted one position right: vertices 4..7 of kQuad4TwoRanges.
+const unsigned short kIdx6Right[] = {4, 5, 6, 6, 5, 7};
 const unsigned short kIdx12[] = {0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7};
 const unsigned int kIdx6_32[] = {0, 1, 2, 2, 1, 3};
 
@@ -5645,6 +5647,270 @@ void report_vb_item(const char* path, const char* item, const SmallRead& back,
         " want_right=%d reason=%s\n", path, item, ok ? "PASS" : "FAIL", left.dark,
         right.dark, want_left ? 1 : 0, want_right ? 1 : 0, reason);
     if (!ok) ++g_failures;
+}
+
+// ---------------------------------------------------------------------------
+// v10: dynamic buffer renaming across draws in one frame
+// ---------------------------------------------------------------------------
+// D2D batches its geometry through a dynamic vertex buffer that it refills with
+// Map(WRITE_DISCARD) for every primitive. If a later Map is handed the same
+// allocation an earlier draw still reads, that earlier primitive picks up the
+// newer vertices: it lands where the later one belongs and its own half stays
+// empty. The cases below vary only how many Maps happen and whether a Flush
+// separates them, so a dropped left/right half names the mechanism.
+int run_dyn_rename(bool warp, bool debug_layer) {
+    const char* path = "dyn-rename";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "dyn_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "dyn_ps", kQuadPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                      nullptr, vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ComPtr<ID3D11Buffer> vb_a;
+    if (!create_buffer(path, g.device.Get(), nullptr, sizeof(kQuad4Left),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DYNAMIC, vb_a)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+    const UINT stride = 8;
+
+    int items = 0;
+    int failed = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    // Bind, draw the left quad, then refill and draw the right quad through the
+    // same buffer. A second Map that reuses the allocation the first draw still
+    // reads leaves the left half empty. `flush_between` submits the first draw
+    // first, which is the documented way to keep a discarded allocation alive.
+    auto two_draws = [&](const char* item, bool flush_between, bool same_buffer) {
+        ComPtr<ID3D11Buffer> vb_b;
+        if (!same_buffer &&
+            !create_buffer(path, g.device.Get(), nullptr, sizeof(kQuad4Left),
+                           D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DYNAMIC, vb_b)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=buffer_create_failed\n", path, item);
+            return;
+        }
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vb = vb_a.Get();
+        UINT offset = 0;
+        g.context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        if (!fill_dynamic(path, g.context.Get(), vb_a.Get(), kQuad4Left,
+                          sizeof(kQuad4Left))) {
+            ++failed;
+            ++g_failures;
+            return;
+        }
+        g.context->Draw(6, 0);
+        if (flush_between) g.context->Flush();
+        ID3D11Buffer* vb2 = same_buffer ? vb_a.Get() : vb_b.Get();
+        g.context->IASetVertexBuffers(0, 1, &vb2, &stride, &offset);
+        if (!fill_dynamic(path, g.context.Get(), vb2, kQuad4TwoRanges + 8,
+                          sizeof(kQuad4Left))) {
+            ++failed;
+            ++g_failures;
+            return;
+        }
+        g.context->Draw(6, 0);
+        g.context->Flush();
+        const unsigned long long before = g_failures;
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        report_vb_item(path, item, back, true, true);
+        if (g_failures != before) ++failed;
+    };
+
+    two_draws("two_maps_one_buffer_no_flush", false, true);
+    two_draws("two_maps_one_buffer_flush_between", true, true);
+    two_draws("two_maps_two_buffers", false, false);
+
+    // A Map(WRITE_DISCARD) that writes nothing still discards: if the driver
+    // shares the allocation with the pending draw, the left half goes empty
+    // even though the second draw never touches that buffer again.
+    {
+        const char* item = "discard_map_without_write";
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vb = vb_a.Get();
+        UINT offset = 0;
+        g.context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        bool ok = fill_dynamic(path, g.context.Get(), vb_a.Get(), kQuad4Left,
+                              sizeof(kQuad4Left));
+        if (ok) g.context->Draw(6, 0);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hr_map = g.context->Map(vb_a.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
+                                              &mapped);
+        out("MODE=%s ITEM=%s stage=second_map_no_write hr=0x%08lx\n", path, item,
+            static_cast<unsigned long>(hr_map));
+        if (SUCCEEDED(hr_map)) g.context->Unmap(vb_a.Get(), 0);
+        g.context->Flush();
+        const unsigned long long before = g_failures;
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!ok || !back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=setup_failed\n", path, item);
+        } else {
+            report_vb_item(path, item, back, true, false);
+            if (g_failures != before) ++failed;
+        }
+    }
+
+    // Both halves written by one Map, then two draws that differ only in the
+    // vertex buffer offset D2D uses to step between primitives.
+    {
+        const char* item = "one_map_two_offsets";
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        bool ok = fill_dynamic(path, g.context.Get(), vb_a.Get(), kQuad4TwoRanges,
+                              sizeof(kQuad4TwoRanges));
+        if (ok) {
+            ID3D11Buffer* vb = vb_a.Get();
+            UINT offset = 0;
+            g.context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            g.context->Draw(6, 0);
+            offset = 4 * stride;
+            g.context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            g.context->Draw(6, 0);
+        }
+        g.context->Flush();
+        const unsigned long long before = g_failures;
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!ok || !back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=setup_failed\n", path, item);
+        } else {
+            report_vb_item(path, item, back, true, true);
+            if (g_failures != before) ++failed;
+        }
+    }
+
+    // The index buffer side of the same question: one vertex buffer holding both
+    // quads, one dynamic index buffer refilled between the two draws.
+    {
+        const char* item = "two_maps_dynamic_index_buffer";
+        ComPtr<ID3D11Buffer> ib;
+        bool ok = create_buffer(path, g.device.Get(), nullptr, sizeof(kIdx12),
+                                D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DYNAMIC, ib) &&
+                  fill_dynamic(path, g.context.Get(), vb_a.Get(), kQuad4TwoRanges,
+                               sizeof(kQuad4TwoRanges));
+        if (ok) {
+            g.context->ClearRenderTargetView(rtv.Get(), white);
+            g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+            ID3D11Buffer* vb = vb_a.Get();
+            UINT offset = 0;
+            g.context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            ok = fill_dynamic(path, g.context.Get(), ib.Get(), kIdx6, sizeof(kIdx6));
+            if (ok) {
+                g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+                g.context->DrawIndexed(6, 0, 0);
+                ok = fill_dynamic(path, g.context.Get(), ib.Get(), kIdx6Right,
+                                  sizeof(kIdx6Right));
+                if (ok) g.context->DrawIndexed(6, 0, 0);
+            }
+        }
+        g.context->Flush();
+        const unsigned long long before = g_failures;
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        ++items;
+        if (!ok || !back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=setup_failed\n", path, item);
+        } else {
+            report_vb_item(path, item, back, true, true);
+            if (g_failures != before) ++failed;
+        }
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
 }
 
 int run_vb_paths(bool warp, bool debug_layer) {
@@ -10650,6 +10916,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "channel-probe") return run_channel_probe(warp, debug_layer);
     if (mode == "forced-sample") return run_forced_sample(warp, debug_layer);
     if (mode == "msaa-aa") return run_msaa_aa(warp, debug_layer);
+    if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
     if (mode == "uint-rt-matrix") return run_uint_rt_matrix(warp, debug_layer);
@@ -10882,6 +11149,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("msaa-aa");
             } else if (value == L"coverage-mask") {
                 modes.push_back("coverage-mask");
+            } else if (value == L"dyn-rename") {
+                modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
                 modes.push_back("vb-paths");
             } else if (value == L"mask-write-srv") {
