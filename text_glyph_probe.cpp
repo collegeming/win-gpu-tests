@@ -1212,7 +1212,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
                 name, static_cast<unsigned long>(hr));
             return;
         }
-        body(t.rt, black.Get());
+        body(t.rt.Get(), black.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (!target_map(path, g, t, mapped)) {
             ++failed;
