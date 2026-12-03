@@ -5735,6 +5735,7 @@ int run_dyn_rename(bool warp, bool debug_layer) {
     }
     g.context->IASetInputLayout(layout.Get());
     g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
 
     ComPtr<ID3D11Buffer> vb_a;
     if (!create_buffer(path, g.device.Get(), nullptr, sizeof(kQuad4Left),
