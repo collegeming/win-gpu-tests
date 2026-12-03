@@ -8729,6 +8729,235 @@ int run_atlas_hazard(bool warp, bool debug_layer) {
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
+// The distinguishing experiment for the "every second primitive is missing"
+// pattern. The batch cases so far only recorded whether a region had ink, which
+// cannot tell two very different failures apart:
+//   A) the even-numbered draw is dropped outright, leaving region i with color i
+//   B) the even-numbered draw reuses the previous primitive's rectangle, so it
+//      repaints region i-1 with color i and leaves region i untouched
+// Giving every primitive its own colour and reading the centre pixel of every
+// region separates them: under (B) region 0 shows colour 1, under (A) it still
+// shows colour 0. Colours are exact 0.0/1.0 values so the expected byte is
+// unambiguous.
+struct TrailColor {
+    float rgba[4];
+    const char* name;
+};
+
+const TrailColor kTrailColors[5] = {
+    {{0.0f, 0.0f, 0.0f, 1.0f}, "black"},
+    {{1.0f, 0.0f, 0.0f, 1.0f}, "red"},
+    {{0.0f, 1.0f, 0.0f, 1.0f}, "green"},
+    {{0.0f, 0.0f, 1.0f, 1.0f}, "blue"},
+    {{0.5f, 0.5f, 0.5f, 1.0f}, "grey"},
+};
+
+int run_color_trail(bool warp, bool debug_layer) {
+    const char* path = "color-trail";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "ct_vs", kCbRectVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "ct_ps", kCbRectPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    CbRect init{};
+    ComPtr<ID3D11Buffer> cb_dyn;
+    if (!create_buffer(path, g.device.Get(), nullptr, sizeof(init),
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb_dyn)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=cb_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    ID3D11Buffer* cbs = cb_dyn.Get();
+    g.context->VSSetConstantBuffers(0, 1, &cbs);
+    g.context->PSSetConstantBuffers(0, 1, &cbs);
+
+    // Vertical slots: every primitive owns a column of the target, so a
+    // primitive that lands on a neighbour's rectangle is visible in the wrong
+    // column instead of hiding under the right one.
+    struct Slot {
+        int x0, x1, center;
+    };
+    auto make_slots = [&](int count, Slot* slots) {
+        for (int i = 0; i < count; ++i) {
+            const int x0 = (kVbSize * i) / count;
+            const int x1 = (kVbSize * (i + 1)) / count;
+            slots[i] = Slot{x0, x1, (x0 + x1) / 2};
+        }
+    };
+
+    Slot slots[5];
+    auto write_primitive = [&](int count, int i, bool flush_between) {
+        CbRect v{};
+        make_slots(count, slots);
+        // NDC x for the slot edges.
+        v.rect[0] = 2.0f * (static_cast<float>(slots[i].x0) / kVbSize) - 1.0f;
+        v.rect[1] = -1.0f;
+        v.rect[2] = 2.0f * (static_cast<float>(slots[i].x1) / kVbSize) - 1.0f;
+        v.rect[3] = 1.0f;
+        memcpy(v.color, kTrailColors[i].rgba, sizeof(v.color));
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(g.context->Map(cb_dyn.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+            return;
+        memcpy(m.pData, &v, sizeof(v));
+        g.context->Unmap(cb_dyn.Get(), 0);
+        g.context->DrawIndexed(6, 0, 0);
+        if (flush_between) g.context->Flush();
+    };
+
+    int items = 0;
+    int failed = 0;
+    auto judge = [&](const char* item, int count, bool flush_between) {
+        ++items;
+        make_slots(count, slots);
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        for (int i = 0; i < count; ++i) write_primitive(count, i, flush_between);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        bool ok = true;
+        out("MODE=%s ITEM=%s TRACE count=%d\n", path, item, count);
+        for (int i = 0; i < count; ++i) {
+            const int y = kVbSize / 2;
+            const size_t off = static_cast<size_t>(y) * static_cast<size_t>(back.pitch) +
+                               static_cast<size_t>(slots[i].center) * 4u;
+            const int b = back.bytes[off + 0];
+            const int gv = back.bytes[off + 1];
+            const int r = back.bytes[off + 2];
+            const int er = static_cast<int>(kTrailColors[i].rgba[0] * 255.0f + 0.5f);
+            const int eg = static_cast<int>(kTrailColors[i].rgba[1] * 255.0f + 0.5f);
+            const int eb = static_cast<int>(kTrailColors[i].rgba[2] * 255.0f + 0.5f);
+            // Which of the batch colours this pixel actually is.
+            const char* seen = "white";
+            for (int k = 0; k < count; ++k) {
+                const int kr = static_cast<int>(kTrailColors[k].rgba[0] * 255.0f + 0.5f);
+                const int kg = static_cast<int>(kTrailColors[k].rgba[1] * 255.0f + 0.5f);
+                const int kb = static_cast<int>(kTrailColors[k].rgba[2] * 255.0f + 0.5f);
+                if (std::abs(r - kr) <= 2 && std::abs(gv - kg) <= 2 &&
+                    std::abs(b - kb) <= 2) {
+                    seen = kTrailColors[k].name;
+                    break;
+                }
+            }
+            const bool exact = std::abs(r - er) <= 2 && std::abs(gv - eg) <= 2 &&
+                               std::abs(b - eb) <= 2;
+            if (!exact) ok = false;
+            out("MODE=%s ITEM=%s SLOT=%d expect=%s got=%s rgb=%d,%d,%d %s\n", path, item,
+                i, kTrailColors[i].name, seen, r, gv, b, exact ? "" : "<-- mismatch");
+        }
+        if (!ok) ++failed;
+        out("MODE=%s ITEM=%s RESULT=%s reason=%s\n", path, item, ok ? "PASS" : "FAIL",
+            ok ? "ok" : "slot_colors_wrong");
+    };
+
+    judge("three_distinct_colors", 3, false);
+    judge("four_distinct_colors", 4, false);
+    judge("five_distinct_colors", 5, false);
+    judge("three_distinct_flush_between", 3, true);
+    judge("two_distinct_colors", 2, false);
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+
 
 
 
@@ -14234,6 +14463,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "deferred-per-prim") return run_deferred_per_prim(warp, debug_layer);
     if (mode == "cb-map-vs") return run_cb_map_vs(warp, debug_layer);
     if (mode == "atlas-hazard") return run_atlas_hazard(warp, debug_layer);
+    if (mode == "color-trail") return run_color_trail(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -14488,6 +14718,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("deferred-per-prim");
             } else if (value == L"cb-map-vs") {
             } else if (value == L"atlas-hazard") {
+            } else if (value == L"color-trail") {
+                modes.push_back("color-trail");
                 modes.push_back("atlas-hazard");
                 modes.push_back("cb-map-vs");
             } else if (value == L"dyn-rename") {
