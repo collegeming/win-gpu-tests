@@ -9573,6 +9573,19 @@ int run_cb_window_batch(bool warp, bool debug_layer) {
         }
     });
 
+    // Control for the control: bind with the plain VSSetConstantBuffers, which has
+    // no window at all. Every draw then reads cb0[0..1], i.e. window 0, so only
+    // slot 0 can take ink. If this passes while the Context1 cases fail, the
+    // Context1 binding path is what is broken rather than the window arithmetic.
+    judge("plain_bind_all_first", 3, first_only, [&] {
+        for (int i = 0; i < 3; ++i) {
+            ID3D11Buffer* cbs = cb.Get();
+            g.context->VSSetConstantBuffers(0, 1, &cbs);
+            g.context->PSSetConstantBuffers(0, 1, &cbs);
+            g.context->DrawIndexed(6, 0, 0);
+        }
+    });
+
     judge("three_windows_all_first", 3, first_only, [&] {
         for (int i = 0; i < 3; ++i) {
             bind_window(0);
