@@ -7858,6 +7858,258 @@ int run_discard_per_prim(bool warp, bool debug_layer) {
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
+int run_deferred_per_prim(bool warp, bool debug_layer) {
+    const char* path = "deferred-per-prim";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "df_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    if (SUCCEEDED(hr))
+        hr = a8_compile(path, "df_ps", kQuadPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.SemanticIndex = 0;
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.AlignedByteOffset = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_RASTERIZER_DESC raster_desc{};
+    raster_desc.FillMode = D3D11_FILL_SOLID;
+    raster_desc.CullMode = D3D11_CULL_NONE;
+    raster_desc.DepthClipEnable = TRUE;
+    ComPtr<ID3D11RasterizerState> raster;
+    hr = g.device->CreateRasterizerState(&raster_desc, raster.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=raster_create_failed\n", path);
+        return 2;
+    }
+    D3D11_BLEND_DESC blend_desc{};
+    blend_desc.RenderTarget[0].BlendEnable = FALSE;
+    blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11BlendState> blend;
+    hr = g.device->CreateBlendState(&blend_desc, blend.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kThirds, sizeof(kThirds),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx18, sizeof(kIdx18),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3D11DeviceContext> deferred;
+    hr = g.device->CreateDeferredContext(0, deferred.GetAddressOf());
+    out("MODE=%s stage=create_deferred_context hr=0x%08lx present=%s\n", path,
+        static_cast<unsigned long>(hr), deferred ? "yes" : "no");
+    if (FAILED(hr) || !deferred) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=deferred_context_unavailable\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const D3D11_RECT full_scissor = {0, 0, kVbSize, kVbSize};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+
+    auto set_state = [&](ID3D11DeviceContext* c) {
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<FLOAT>(kVbSize);
+        vp.Height = static_cast<FLOAT>(kVbSize);
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        c->RSSetViewports(1, &vp);
+        c->RSSetState(raster.Get());
+        c->RSSetScissorRects(1, &full_scissor);
+        c->OMSetBlendState(blend.Get(), blend_factor, 0xffffffff);
+        ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
+        c->OMSetRenderTargets(1, rtvs, nullptr);
+        c->IASetInputLayout(layout.Get());
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11Buffer* vbs = vb.Get();
+        c->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        c->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        c->VSSetShader(vs.Get(), nullptr, 0);
+        c->PSSetShader(ps.Get(), nullptr, 0);
+    };
+
+    int items = 0;
+    int failed = 0;
+    auto judge = [&](const char* item, auto&& draws) {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->Flush();
+        draws();
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                          staging.Get(), kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        const PixelStats a = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[0]);
+        const PixelStats b = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[1]);
+        const PixelStats c = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                     thirds[2]);
+        const bool ok = a.dark > kVbMinDark && b.dark > kVbMinDark && c.dark > kVbMinDark;
+        out("MODE=%s ITEM=%s RESULT=%s a_dark=%llu b_dark=%llu c_dark=%llu reason=%s\n",
+            path, item, ok ? "PASS" : "FAIL", a.dark, b.dark, c.dark,
+            ok ? "ok" : (a.dark <= kVbMinDark ? "a_missing"
+                          : (b.dark <= kVbMinDark ? "b_missing" : "c_missing")));
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    judge("immediate_three_draws", [&]() {
+        set_state(g.context.Get());
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->DrawIndexed(6, 0, 4);
+        g.context->DrawIndexed(6, 0, 8);
+    });
+
+    judge("three_lists_restore_false", [&]() {
+        for (int i = 0; i < 3; ++i) {
+            set_state(deferred.Get());
+            deferred->DrawIndexed(6, 0, 4 * i);
+            ComPtr<ID3D11CommandList> list;
+            const HRESULT h = deferred->FinishCommandList(FALSE, list.GetAddressOf());
+            if (FAILED(h)) {
+                out("MODE=%s stage=finish_list i=%d hr=0x%08lx\n", path, i,
+                    static_cast<unsigned long>(h));
+                continue;
+            }
+            g.context->ExecuteCommandList(list.Get(), FALSE);
+        }
+    });
+
+    judge("three_lists_restore_true", [&]() {
+        for (int i = 0; i < 3; ++i) {
+            set_state(deferred.Get());
+            deferred->DrawIndexed(6, 0, 4 * i);
+            ComPtr<ID3D11CommandList> list;
+            const HRESULT h = deferred->FinishCommandList(FALSE, list.GetAddressOf());
+            if (FAILED(h)) continue;
+            g.context->ExecuteCommandList(list.Get(), TRUE);
+        }
+    });
+
+    judge("one_list_three_draws", [&]() {
+        set_state(deferred.Get());
+        deferred->DrawIndexed(6, 0, 0);
+        deferred->DrawIndexed(6, 0, 4);
+        deferred->DrawIndexed(6, 0, 8);
+        ComPtr<ID3D11CommandList> list;
+        if (SUCCEEDED(deferred->FinishCommandList(FALSE, list.GetAddressOf())))
+            g.context->ExecuteCommandList(list.Get(), FALSE);
+    });
+
+    judge("lists_state_then_immediate_draw", [&]() {
+        for (int i = 0; i < 3; ++i) {
+            set_state(deferred.Get());
+            ComPtr<ID3D11CommandList> list;
+            if (FAILED(deferred->FinishCommandList(FALSE, list.GetAddressOf()))) continue;
+            g.context->ExecuteCommandList(list.Get(), FALSE);
+            g.context->DrawIndexed(6, 0, 4 * i);
+        }
+    });
+
+    judge("three_lists_clear_inside", [&]() {
+        for (int i = 0; i < 3; ++i) {
+            set_state(deferred.Get());
+            deferred->ClearRenderTargetView(rtv.Get(), white);
+            deferred->DrawIndexed(6, 0, 4 * i);
+            ComPtr<ID3D11CommandList> list;
+            if (FAILED(deferred->FinishCommandList(FALSE, list.GetAddressOf()))) continue;
+            g.context->ExecuteCommandList(list.Get(), FALSE);
+        }
+    });
+
+    judge("reuse_context_three_lists", [&]() {
+        for (int i = 0; i < 3; ++i) {
+            set_state(deferred.Get());
+            deferred->DrawIndexed(6, 0, 4 * i);
+            ComPtr<ID3D11CommandList> list;
+            if (FAILED(deferred->FinishCommandList(FALSE, list.GetAddressOf()))) continue;
+            g.context->ExecuteCommandList(list.Get(), FALSE);
+        }
+    });
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
 
 
 // Mimics the shape of D2D's per-primitive AA path: every primitive costs two
@@ -13356,6 +13608,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "rebind-per-draw") return run_rebind_per_draw(warp, debug_layer);
     if (mode == "texarray-mask") return run_texarray_mask(warp, debug_layer);
     if (mode == "discard-per-prim") return run_discard_per_prim(warp, debug_layer);
+    if (mode == "deferred-per-prim") return run_deferred_per_prim(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -13606,6 +13859,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("texarray-mask");
             } else if (value == L"discard-per-prim") {
                 modes.push_back("discard-per-prim");
+            } else if (value == L"deferred-per-prim") {
+                modes.push_back("deferred-per-prim");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
