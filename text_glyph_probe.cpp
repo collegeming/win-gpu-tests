@@ -8974,11 +8974,14 @@ const char* kCbRectAlphaPsSource =
 // carries the antialiasing of a widened triangle: the inner corners get 1.0 and
 // the outer rim gets 0.0, and the hardware interpolates the rest.
 const char* kCoverVsSource =
+    "cbuffer R : register(b0) { float4 rect; float4 color; };\n"
     "struct VSIn { float2 pos : POSITION; float cov : TEXCOORD0; };\n"
     "struct VSOut { float4 pos : SV_POSITION; float cov : TEXCOORD0; };\n"
     "VSOut main(VSIn i) {\n"
     "    VSOut o;\n"
-    "    o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    float2 t = i.pos * 0.5f + 0.5f;\n"
+    "    float2 p = lerp(rect.xy, rect.zw, t);\n"
+    "    o.pos = float4(p, 0.0f, 1.0f);\n"
     "    o.cov = i.cov;\n"
     "    return o;\n"
     "}\n";
