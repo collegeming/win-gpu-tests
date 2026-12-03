@@ -1297,6 +1297,13 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     }
     gpu_adapter(path, g.device.Get());
     install_draw_trace(g.context.Get());
+    {
+        const unsigned calib_before = g_trace_seq;
+        g.context->Draw(0, 0);
+        g.context->DrawIndexed(0, 0, 0);
+        out("TRACE calib draw_slots_seen=%u expected=2\n",
+            g_trace_seq - calib_before);
+    }
 
     ComPtr<IDWriteTextLayout> layout;
     HRESULT hr = g.dwrite->CreateTextLayout(kText, kTextLen, g.format.Get(),
