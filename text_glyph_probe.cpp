@@ -7045,6 +7045,526 @@ int run_state_per_draw(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// rebind-per-draw: re-bind the *same* object before every draw.
+// state-per-draw only ever changed values (scissor / blend / PS / CB / SRV /
+// viewport). D2D instead re-binds identical RTV, input layout, vertex buffer,
+// pixel shader and sampler objects once per primitive. A driver that treats
+// "the same object re-bound" as a no-op while the pending command buffer still
+// holds a stale pointer loses exactly the alternate primitives.
+// ---------------------------------------------------------------------------
+int run_rebind_per_draw(bool warp, bool debug_layer) {
+    const char* path = "rebind-per-draw";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    const char* kTexPs =
+        "Texture2D t0 : register(t0);\n"
+        "SamplerState s0 : register(s0);\n"
+        "float4 main(float4 p : SV_POSITION) : SV_Target {\n"
+        "    return t0.Sample(s0, float2(0.5f, 0.5f));\n"
+        "}\n";
+
+    ComPtr<ID3DBlob> vs_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "rb_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    ComPtr<ID3D11VertexShader> vs;
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                          vs_blob->GetBufferSize(), nullptr,
+                                          vs.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=vs_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    auto make_ps = [&](const char* name, const char* src,
+                       ComPtr<ID3D11PixelShader>& ps) -> bool {
+        ComPtr<ID3DBlob> blob;
+        const char* used_ps = nullptr;
+        HRESULT h = a8_compile(path, name, src, "ps_5_0", "ps_4_0",
+                               blob.GetAddressOf(), &used_ps);
+        if (FAILED(h)) {
+            out("MODE=%s stage=%s compile_failed hr=0x%08lx\n", path, name,
+                static_cast<unsigned long>(h));
+            return false;
+        }
+        h = g.device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(),
+                                        nullptr, ps.GetAddressOf());
+        return SUCCEEDED(h);
+    };
+    ComPtr<ID3D11PixelShader> ps_black, ps_tex;
+    if (!make_ps("rb_ps_black", kQuadPsSource, ps_black) ||
+        !make_ps("rb_ps_tex", kTexPs, ps_tex)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=ps_create_failed\n", path);
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+
+    // Explicit states, kept alive so every case re-binds the same object.
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    ComPtr<ID3D11RasterizerState> raster;
+    if (FAILED(g.device->CreateRasterizerState(&rd, raster.GetAddressOf()))) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=raster_create_failed\n", path);
+        return 2;
+    }
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = FALSE;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11BlendState> blend;
+    if (FAILED(g.device->CreateBlendState(&bd, blend.GetAddressOf()))) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11SamplerState> samp;
+    {
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        g.device->CreateSamplerState(&sd, samp.GetAddressOf());
+    }
+    ComPtr<ID3D11Texture2D> t_black;
+    ComPtr<ID3D11ShaderResourceView> srv_black;
+    {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 1;
+        d.Height = 1;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_IMMUTABLE;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const uint8_t px[4] = {0, 0, 0, 255};
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = px;
+        sd.SysMemPitch = 4;
+        g.device->CreateTexture2D(&d, &sd, t_black.GetAddressOf());
+        g.device->CreateShaderResourceView(t_black.Get(), nullptr,
+                                           srv_black.GetAddressOf());
+    }
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kThirds, sizeof(kThirds),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx18, sizeof(kIdx18),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float bf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const D3D11_RECT full_scissor = {0, 0, kVbSize, kVbSize};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+
+    int items = 0;
+    int failed = 0;
+    // rebind_mask bits: 1 RTV, 2 layout, 4 VB, 8 IB, 16 PS, 32 sampler+SRV,
+    // 64 blend, 128 raster, 256 topology.
+    auto run_case = [&](const char* item, int rebind_mask) {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->RSSetState(raster.Get());
+        g.context->RSSetScissorRects(1, &full_scissor);
+        g.context->OMSetBlendState(blend.Get(), bf, 0xffffffff);
+        g.context->IASetInputLayout(layout.Get());
+        g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        g.context->PSSetShader(ps_black.Get(), nullptr, 0);
+        for (int i = 0; i < 3; ++i) {
+            if (rebind_mask & 1)
+                g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+            if (rebind_mask & 2) g.context->IASetInputLayout(layout.Get());
+            if (rebind_mask & 4)
+                g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+            if (rebind_mask & 8)
+                g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+            if (rebind_mask & 16) {
+                g.context->PSSetShader(ps_black.Get(), nullptr, 0);
+            }
+            if (rebind_mask & 32) {
+                g.context->PSSetShader(ps_tex.Get(), nullptr, 0);
+                ID3D11SamplerState* ss = samp.Get();
+                g.context->PSSetSamplers(0, 1, &ss);
+                ID3D11ShaderResourceView* sv = srv_black.Get();
+                g.context->PSSetShaderResources(0, 1, &sv);
+            }
+            if (rebind_mask & 64)
+                g.context->OMSetBlendState(blend.Get(), bf, 0xffffffff);
+            if (rebind_mask & 128) g.context->RSSetState(raster.Get());
+            if (rebind_mask & 256)
+                g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g.context->DrawIndexed(6, 0, 4 * i);
+        }
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                          staging.Get(), kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        PixelStats s[3];
+        for (int i = 0; i < 3; ++i)
+            s[i] = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize, thirds[i]);
+        bool ok = true;
+        for (int i = 0; i < 3; ++i)
+            if (s[i].dark <= kVbMinDark) ok = false;
+        out("MODE=%s ITEM=%s RESULT=%s a_dark=%llu b_dark=%llu c_dark=%llu mask=%d"
+            " reason=%s\n", path, item, ok ? "PASS" : "FAIL", s[0].dark, s[1].dark,
+            s[2].dark, rebind_mask, ok ? "ok" : "third_missing");
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    run_case("rebind_none", 0);
+    run_case("rebind_rtv_per_draw", 1);
+    run_case("rebind_layout_per_draw", 2);
+    run_case("rebind_vb_per_draw", 4);
+    run_case("rebind_ib_per_draw", 8);
+    run_case("rebind_ps_per_draw", 16);
+    run_case("rebind_sampler_srv_per_draw", 32);
+    run_case("rebind_blend_per_draw", 64);
+    run_case("rebind_raster_per_draw", 128);
+    run_case("rebind_topology_per_draw", 256);
+    run_case("rebind_all_per_draw", 0x1ff);
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// texarray-mask: the one HLSL shape no earlier probe covered.
+// d2d1.dll's own text shaders declare "Texture2D<uint> g_coverageTexture[8]"
+// and index the array from a constant buffer, which becomes a real
+// Texture2DArray + dynamic slice index. Every probe so far used ArraySize = 1,
+// and countbits_array_index faked the array with eight separate textures and a
+// chain of if-statements.
+// ---------------------------------------------------------------------------
+int run_texarray_mask(bool warp, bool debug_layer) {
+    const char* path = "texarray-mask";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    const char* kUnormStatic =
+        "Texture2D g_slices : register(t0);\n"
+        "float4 main() : SV_Target {\n"
+        "    float f = g_slices.Load(int3(0, 0, 0)).r;\n"
+        "    return float4(f, f, f, 1.0f);\n"
+        "}\n";
+    const char* kUnormDynamic =
+        "Texture2D g_slices : register(t0);\n"
+        "cbuffer Slice : register(b0) { uint g_index; };\n"
+        "float4 main() : SV_Target {\n"
+        "    float f = g_slices.Load(int3(0, 0, g_index)).r;\n"
+        "    return float4(f, f, f, 1.0f);\n"
+        "}\n";
+    const char* kUintStatic =
+        "Texture2D<uint> g_slices : register(t0);\n"
+        "float4 main() : SV_Target {\n"
+        "    uint v = g_slices.Load(int3(0, 0, 0));\n"
+        "    float f = float(v) / 255.0f;\n"
+        "    return float4(f, f, f, 1.0f);\n"
+        "}\n";
+    const char* kUintDynamic =
+        "Texture2D<uint> g_slices : register(t0);\n"
+        "cbuffer Slice : register(b0) { uint g_index; };\n"
+        "float4 main() : SV_Target {\n"
+        "    uint v = g_slices.Load(int3(0, 0, g_index));\n"
+        "    float f = float(v) / 255.0f;\n"
+        "    return float4(f, f, f, 1.0f);\n"
+        "}\n";
+
+    ComPtr<ID3DBlob> vs_blob;
+    const char* used = nullptr;
+    HRESULT hr = a8_compile(path, "ta_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used);
+    ComPtr<ID3D11VertexShader> vs;
+    if (SUCCEEDED(hr))
+        hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                          vs_blob->GetBufferSize(), nullptr,
+                                          vs.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=vs_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    auto make_ps = [&](const char* name, const char* src,
+                       ComPtr<ID3D11PixelShader>& ps) -> bool {
+        ComPtr<ID3DBlob> blob;
+        const char* used_ps = nullptr;
+        HRESULT h = a8_compile(path, name, src, "ps_5_0", "ps_4_0",
+                               blob.GetAddressOf(), &used_ps);
+        if (FAILED(h)) {
+            out("MODE=%s stage=%s compile_failed hr=0x%08lx\n", path, name,
+                static_cast<unsigned long>(h));
+            return false;
+        }
+        h = g.device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(),
+                                        nullptr, ps.GetAddressOf());
+        return SUCCEEDED(h);
+    };
+    ComPtr<ID3D11PixelShader> ps_unorm_static, ps_unorm_dyn, ps_uint_static,
+        ps_uint_dyn;
+    if (!make_ps("ta_unorm_static", kUnormStatic, ps_unorm_static) ||
+        !make_ps("ta_unorm_dyn", kUnormDynamic, ps_unorm_dyn) ||
+        !make_ps("ta_uint_static", kUintStatic, ps_uint_static) ||
+        !make_ps("ta_uint_dyn", kUintDynamic, ps_uint_dyn)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=ps_create_failed\n", path);
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elem{};
+    elem.SemanticName = "POSITION";
+    elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    elem.InputSlot = 0;
+    elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed\n", path);
+        return 2;
+    }
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+
+    // Eight 1x1 slices: slice 0 is black, slice 1 is 60% gray, the rest black.
+    auto make_array = [&](const char* name, DXGI_FORMAT fmt,
+                          ComPtr<ID3D11Texture2D>& arr,
+                          ComPtr<ID3D11ShaderResourceView>& srv) -> bool {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 1;
+        d.Height = 1;
+        d.MipLevels = 1;
+        d.ArraySize = 8;
+        d.Format = fmt;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_IMMUTABLE;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        uint8_t slices[8] = {0, 153, 0, 0, 0, 0, 0, 0};
+        D3D11_SUBRESOURCE_DATA sd[8]{};
+        for (int i = 0; i < 8; ++i) {
+            sd[i].pSysMem = &slices[i];
+            sd[i].SysMemPitch = 1;
+            sd[i].SysMemSlicePitch = 1;
+        }
+        const HRESULT h = g.device->CreateTexture2D(&d, sd, arr.GetAddressOf());
+        out("MODE=%s stage=create_array name=%s fmt=%s array=8 hr=0x%08lx\n", path, name,
+            fmt_name(fmt), static_cast<unsigned long>(h));
+        if (FAILED(h)) return false;
+        const HRESULT h2 =
+            g.device->CreateShaderResourceView(arr.Get(), nullptr, srv.GetAddressOf());
+        out("MODE=%s stage=create_array_srv name=%s hr=0x%08lx\n", path, name,
+            static_cast<unsigned long>(h2));
+        return SUCCEEDED(h2);
+    };
+    ComPtr<ID3D11Texture2D> arr_unorm, arr_uint;
+    ComPtr<ID3D11ShaderResourceView> srv_unorm, srv_uint;
+    if (!make_array("unorm", DXGI_FORMAT_R8_UNORM, arr_unorm, srv_unorm) ||
+        !make_array("uint", DXGI_FORMAT_R8_UINT, arr_uint, srv_uint)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=array_create_failed\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3D11Buffer> cb;
+    {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        const uint32_t init[4] = {0, 0, 0, 0};
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = init;
+        g.device->CreateBuffer(&bd, &sd, cb.GetAddressOf());
+    }
+    ID3D11Buffer* cbs = cb.Get();
+    g.context->PSSetConstantBuffers(0, 1, &cbs);
+
+    ComPtr<ID3D11Buffer> vb, ib;
+    if (!create_buffer(path, g.device.Get(), kThirds, sizeof(kThirds),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx18, sizeof(kIdx18),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+
+    const UINT stride = 8, offset = 0;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const D3D11_RECT full_scissor = {0, 0, kVbSize, kVbSize};
+    const RECT thirds[3] = {RECT{4, 4, 80, 252}, RECT{92, 4, 164, 252},
+                            RECT{176, 4, 252, 252}};
+
+    enum Expect { kDark, kGrayMode };
+    int items = 0;
+    int failed = 0;
+    // indices == nullptr means "the PS has no dynamic index": draw all three
+    // thirds with one binding.
+    auto run_case = [&](const char* item, ID3D11PixelShader* ps,
+                        ID3D11ShaderResourceView* srv, const int* indices,
+                        const Expect exp[3]) {
+        g.context->ClearRenderTargetView(rtv.Get(), white);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->RSSetScissorRects(1, &full_scissor);
+        ID3D11Buffer* vbs = vb.Get();
+        g.context->IASetVertexBuffers(0, 1, &vbs, &stride, &offset);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        g.context->PSSetShader(ps, nullptr, 0);
+        g.context->PSSetShaderResources(0, 1, &srv);
+        for (int i = 0; i < 3; ++i) {
+            if (indices) {
+                const uint32_t v[4] = {static_cast<uint32_t>(indices[i]), 0, 0, 0};
+                g.context->UpdateSubresource(cb.Get(), 0, nullptr, v, 0, 0);
+            }
+            g.context->DrawIndexed(6, 0, 4 * i);
+        }
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(),
+                                          staging.Get(), kVbSize, 4);
+        ++items;
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        PixelStats s[3];
+        for (int i = 0; i < 3; ++i)
+            s[i] = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize, thirds[i]);
+        const char* reason[3];
+        bool ok = true;
+        for (int i = 0; i < 3; ++i) {
+            if (exp[i] == kDark) {
+                reason[i] = s[i].dark > kVbMinDark ? "ok" : "missing";
+            } else {
+                reason[i] = s[i].nonwhite <= kVbMinDark
+                                ? "missing"
+                                : (s[i].dark > kVbMinDark / 10 ? "stale_black" : "ok");
+            }
+            if (strcmp(reason[i], "ok") != 0) ok = false;
+        }
+        out("MODE=%s ITEM=%s RESULT=%s a_dark=%llu a_nonwhite=%llu b_dark=%llu"
+            " b_nonwhite=%llu c_dark=%llu c_nonwhite=%llu reason=%s/%s/%s\n",
+            path, item, ok ? "PASS" : "FAIL", s[0].dark, s[0].nonwhite, s[1].dark,
+            s[1].nonwhite, s[2].dark, s[2].nonwhite, reason[0], reason[1], reason[2]);
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    const Expect all_dark[3] = {kDark, kDark, kDark};
+    const Expect alt[3] = {kDark, kGrayMode, kDark};
+    const Expect all_gray[3] = {kGrayMode, kGrayMode, kGrayMode};
+    const int idx_alt[3] = {0, 1, 0};
+    const int idx_gray[3] = {1, 1, 1};
+
+    run_case("unorm_static_slice0", ps_unorm_static.Get(), srv_unorm.Get(), nullptr,
+             all_dark);
+    run_case("unorm_dynamic_alt", ps_unorm_dyn.Get(), srv_unorm.Get(), idx_alt, alt);
+    run_case("unorm_dynamic_all_gray", ps_unorm_dyn.Get(), srv_unorm.Get(), idx_gray,
+             all_gray);
+    run_case("uint_static_slice0", ps_uint_static.Get(), srv_uint.Get(), nullptr,
+             all_dark);
+    run_case("uint_dynamic_alt", ps_uint_dyn.Get(), srv_uint.Get(), idx_alt, alt);
+    run_case("uint_dynamic_all_gray", ps_uint_dyn.Get(), srv_uint.Get(), idx_gray,
+             all_gray);
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 2 : 0;
+}
+
+
 // Mimics the shape of D2D's per-primitive AA path: every primitive costs two
 // draws sharing one 8-bit coverage mask (write the mask, then composite it).
 // If alternate primitives go missing here too, the bug is this two-draw shape
@@ -12538,6 +13058,8 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "dyn-append") return run_dyn_append(warp, debug_layer);
     if (mode == "aa-pipeline") return run_aa_pipeline(warp, debug_layer);
     if (mode == "state-per-draw") return run_state_per_draw(warp, debug_layer);
+    if (mode == "rebind-per-draw") return run_rebind_per_draw(warp, debug_layer);
+    if (mode == "texarray-mask") return run_texarray_mask(warp, debug_layer);
     if (mode == "dyn-rename") return run_dyn_rename(warp, debug_layer);
     if (mode == "vb-paths") return run_vb_paths(warp, debug_layer);
     if (mode == "mask-write-srv") return run_mask_write_srv(warp, debug_layer);
@@ -12782,6 +13304,10 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("aa-pipeline");
             } else if (value == L"state-per-draw") {
                 modes.push_back("state-per-draw");
+            } else if (value == L"rebind-per-draw") {
+                modes.push_back("rebind-per-draw");
+            } else if (value == L"texarray-mask") {
+                modes.push_back("texarray-mask");
             } else if (value == L"dyn-rename") {
                 modes.push_back("dyn-rename");
             } else if (value == L"vb-paths") {
