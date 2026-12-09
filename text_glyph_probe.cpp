@@ -1455,7 +1455,8 @@ static bool install_map_trace(ID3D11DeviceContext* ctx) {
     desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     ComPtr<ID3D11Device> dev;
-    if (FAILED(ctx->GetDevice(dev.GetAddressOf()))) return false;
+    ctx->GetDevice(dev.GetAddressOf()); // returns void; cannot be wrapped in FAILED()
+    if (!dev) return false;
     ComPtr<ID3D11Buffer> buf;
     if (FAILED(dev->CreateBuffer(&desc, nullptr, buf.GetAddressOf()))) return false;
 
@@ -1639,6 +1640,22 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             rt->FillRectangle(D2D1::RectF(8.0f, 80.0f, 72.0f, 144.0f), black);
             hr = rt->EndDraw();
             out("MODE=%s CASE=two_fills_stacked stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_top", reg_top}, {"fill_bottom", reg_bottom}});
+
+    // Same batch with a magenta clear: a lost primitive leaves magenta behind,
+    // a primitive that was drawn white would leave white, which the earlier
+    // white clear could not tell apart.
+    case_run(
+        "two_fills_stacked_magenta",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(0.5f, 0.0f, 0.5f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(8.0f, 80.0f, 72.0f, 144.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_stacked_magenta stage=end_draw hr=0x%08lx\n", path,
                 static_cast<unsigned long>(hr));
         },
         {{"fill_top", reg_top}, {"fill_bottom", reg_bottom}});
