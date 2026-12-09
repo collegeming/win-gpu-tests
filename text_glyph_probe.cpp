@@ -1516,8 +1516,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
             rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
             hr = rt->EndDraw();
-            out("MODE=%s CASE=two_fills_reversed stage=end_draw hr=0x%08lx
-", path,
+            out("MODE=%s CASE=two_fills_reversed stage=end_draw hr=0x%08lx\n", path,
                 static_cast<unsigned long>(hr));
         },
         {{"fill_a", reg_a}, {"fill_b", reg_b}});
@@ -1532,8 +1531,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
             rt->FillRectangle(D2D1::RectF(8.0f, 80.0f, 72.0f, 144.0f), black);
             hr = rt->EndDraw();
-            out("MODE=%s CASE=two_fills_stacked stage=end_draw hr=0x%08lx
-", path,
+            out("MODE=%s CASE=two_fills_stacked stage=end_draw hr=0x%08lx\n", path,
                 static_cast<unsigned long>(hr));
         },
         {{"fill_top", reg_top}, {"fill_bottom", reg_bottom}});
@@ -1547,8 +1545,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
             rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
             hr = rt->EndDraw();
-            out("MODE=%s CASE=three_fills_reversed stage=end_draw hr=0x%08lx
-", path,
+            out("MODE=%s CASE=three_fills_reversed stage=end_draw hr=0x%08lx\n", path,
                 static_cast<unsigned long>(hr));
         },
         {{"fill_a", reg_a}, {"fill_b", reg_b}, {"fill_c", reg_c}});
