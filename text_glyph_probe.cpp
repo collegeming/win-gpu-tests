@@ -1399,6 +1399,113 @@ static void install_device_trace(ID3D11Device* dev) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// vb dump: record every Map() so the D2D batch buffer can be inspected
+// ---------------------------------------------------------------------------
+// The D2D fill batches show up as one Draw(6N) over a buffer no other case
+// writes, so the only way to see what D2D actually put into it is to remember
+// the pointer Map() returned and hex dump it afterwards. Slot 14 of the
+// context vtable is Map for the canonical ID3D11DeviceContext order (the draw
+// slots discovered at runtime match that order), and it is verified with the
+// same canary trick before it is patched.
+typedef HRESULT(STDMETHODCALLTYPE* MapFn)(ID3D11DeviceContext*, ID3D11Resource*, UINT,
+                                          D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+
+struct MapRecord {
+    void* ptr;
+    UINT row;
+    UINT depth;
+    D3D11_MAP type;
+};
+
+constexpr int kMapRecords = 64;
+static MapRecord g_map_records[kMapRecords];
+static volatile unsigned g_map_count = 0;
+static MapFn g_map_orig = nullptr;
+static void** g_map_copy = nullptr;
+
+static HRESULT STDMETHODCALLTYPE trace_map(ID3D11DeviceContext* self, ID3D11Resource* res,
+                                           UINT sub, D3D11_MAP type, UINT flags,
+                                           D3D11_MAPPED_SUBRESOURCE* mapped) {
+    const HRESULT hr = g_map_orig ? g_map_orig(self, res, sub, type, flags, mapped) : E_FAIL;
+    if (SUCCEEDED(hr) && mapped && mapped->pData) {
+        const unsigned n = ++g_map_count;
+        MapRecord& r = g_map_records[n % kMapRecords];
+        r.ptr = mapped->pData;
+        r.row = mapped->RowPitch;
+        r.depth = mapped->DepthPitch;
+        r.type = type;
+    }
+    return hr;
+}
+
+// Returns true when slot 14 answered a Map call, and leaves the slot patched.
+static bool install_map_trace(ID3D11DeviceContext* ctx) {
+    if (!ctx || g_map_copy) return g_map_copy != nullptr;
+    void** orig = *reinterpret_cast<void***>(ctx);
+    void** copy = new void*[kCloneSlots];
+    for (int i = 0; i < kCloneSlots; ++i) copy[i] = orig[i];
+
+    // A small dynamic buffer keeps the canary probe harmless: if slot 14 is not
+    // Map, the call lands in canary_slot() and nothing else happens.
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = 256;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
+    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ComPtr<ID3D11Device> dev;
+    if (FAILED(ctx->GetDevice(dev.GetAddressOf()))) return false;
+    ComPtr<ID3D11Buffer> buf;
+    if (FAILED(dev->CreateBuffer(&desc, nullptr, buf.GetAddressOf()))) return false;
+
+    void* saved = copy[14];
+    copy[14] = reinterpret_cast<void*>(&canary_slot);
+    *reinterpret_cast<void***>(ctx) = copy;
+    g_canary_hits = 0;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    ctx->Map(buf.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (mapped.pData) ctx->Unmap(buf.Get(), 0);
+    const unsigned hits = g_canary_hits;
+    copy[14] = saved;
+    out("MODE=vb-dump TRACE map_slot_hits=%u slot14=%s\n", hits,
+        hits ? "Map" : "not Map");
+    if (!hits) return false;
+
+    g_map_orig = reinterpret_cast<MapFn>(orig[14]);
+    copy[14] = reinterpret_cast<void*>(&trace_map);
+    g_map_copy = copy;
+    return true;
+}
+
+static void dump_map_records(const char* path) {
+    const unsigned total = g_map_count;
+    out("MODE=%s VBMAP maps=%u\n", path, total);
+    const unsigned first = total > kMapRecords ? total - kMapRecords + 1 : 1;
+    int shown = 0;
+    for (unsigned n = total; n >= first && n <= total && shown < 4; --n) {
+        const MapRecord& r = g_map_records[n % kMapRecords];
+        const bool bytes_ok = r.ptr && r.row >= 144 && r.row <= 262144;
+        out("MODE=%s VBMAP seq=%u type=%u row=%u depth=%u dump=%s\n", path, n,
+            static_cast<unsigned>(r.type), r.row, r.depth, bytes_ok ? "yes" : "no");
+        if (!bytes_ok) continue;
+        const unsigned char* p = static_cast<const unsigned char*>(r.ptr);
+        for (int line = 0; line < 12; ++line) {
+            char hex[3 * 16 + 1] = {};
+            for (int i = 0; i < 16; ++i) {
+                static const char* digits = "0123456789abcdef";
+                hex[i * 3 + 0] = digits[(p[line * 16 + i] >> 4) & 0xf];
+                hex[i * 3 + 1] = digits[p[line * 16 + i] & 0xf];
+                hex[i * 3 + 2] = ' ';
+            }
+            hex[3 * 16] = 0;
+            out("MODE=%s VBDATA seq=%u off=%d %s\n", path, n, line * 16, hex);
+        }
+        ++shown;
+    }
+}
+
+
 int run_d2d_batch(bool warp, bool debug_layer) {
     const char* path = "d2d-batch";
     Gpu g;
@@ -15813,6 +15920,7 @@ int run_rt_mask(bool warp, bool debug_layer) {
         return 2;
     }
     gpu_adapter(path, g.device.Get());
+    if (getenv("DROIDVM_VB_DUMP")) install_map_trace(g.context.Get());
 
     ComPtr<ID3DBlob> vs_blob, ps_blob;
     const char* used_vs = nullptr;
@@ -16108,6 +16216,7 @@ int run_rt_mask(bool warp, bool debug_layer) {
         }
     }
 
+    dump_map_records(path);
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 1 : 0;
 }
