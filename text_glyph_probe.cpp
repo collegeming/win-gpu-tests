@@ -1622,6 +1622,48 @@ int run_d2d_batch(bool warp, bool debug_layer) {
             g_trace_seq - calib_before);
     }
 
+    // Clear-colour control: identical geometry and brush, only the clear colour
+    // differs, and these run before any other case.
+    case_run(
+        "probe_magenta_pair",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(0.5f, 0.0f, 0.5f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=probe_magenta_pair stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}});
+
+    case_run(
+        "probe_white_pair",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=probe_white_pair stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}});
+
+    case_run(
+        "probe_magenta_again",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(0.5f, 0.0f, 0.5f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=probe_magenta_again stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}});
+
+
     // Case 1: two filled rects in one batch.
     case_run(
         "two_fills_one_batch",
