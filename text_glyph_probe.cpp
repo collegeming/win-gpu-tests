@@ -1504,6 +1504,28 @@ static void dump_map_records(const char* path) {
         }
     }
 }
+static void dump_last_map(const char* path, const char* label) {
+    if (!g_map_count) return;
+    const MapRecord* found = nullptr;
+    for (unsigned back = 0; back < 8 && back < g_map_count; ++back) {
+        const MapRecord& r = g_map_records[(g_map_count - back) % kMapRecords];
+        if (r.ptr && r.row >= 144 && r.row != 2048) { found = &r; break; }
+    }
+    if (!found) { out("MODE=%s VBCASE case=%s dump=none\n", path, label); return; }
+    out("MODE=%s VBCASE case=%s type=%u row=%u\n", path, label,
+        static_cast<unsigned>(found->type), found->row);
+    const unsigned char* q = static_cast<const unsigned char*>(found->ptr);
+    for (int line = 0; line < 24; ++line) {
+        char hex[3 * 16 + 1] = {};
+        for (int k = 0; k < 16; ++k) {
+            static const char* digits = "0123456789abcdef";
+            hex[k * 3 + 0] = digits[(q[line * 16 + k] >> 4) & 0xf];
+            hex[k * 3 + 1] = digits[q[line * 16 + k] & 0xf];
+            hex[k * 3 + 2] = (k == 15) ? 0 : (char)0x20;
+        }
+        out("MODE=%s VBCASE case=%s off=%d %s\n", path, label, line * 16, hex);
+    }
+}
 
 
 int run_d2d_batch(bool warp, bool debug_layer) {
@@ -1555,6 +1577,7 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         }
         body(t.rt.Get(), black.Get());
         out("MODE=%s CASE=%s draws=%u\n", path, name, g_trace_seq - seq_before);
+        if (getenv("DROIDVM_VB_DUMP")) dump_last_map(path, name);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (!target_map(path, g, t, mapped)) {
             ++failed;
