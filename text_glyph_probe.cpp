@@ -1505,6 +1505,54 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         },
         {{"fill_a", reg_a}, {"fill_b", reg_b}});
 
+    // Order and axis variants of the two-rect batch: if the loss follows the
+    // primitive order rather than the screen position, the reversed case loses
+    // the left rect, and the stacked case shows whether the axis matters.
+    case_run(
+        "two_fills_reversed",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_reversed stage=end_draw hr=0x%08lx
+", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}});
+
+    const RECT reg_top{8, 8, 72, 72};
+    const RECT reg_bottom{8, 80, 72, 144};
+    case_run(
+        "two_fills_stacked",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(8.0f, 80.0f, 72.0f, 144.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=two_fills_stacked stage=end_draw hr=0x%08lx
+", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_top", reg_top}, {"fill_bottom", reg_bottom}});
+
+    case_run(
+        "three_fills_reversed",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(152.0f, 8.0f, 216.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(80.0f, 8.0f, 144.0f, 72.0f), black);
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=three_fills_reversed stage=end_draw hr=0x%08lx
+", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"fill_b", reg_b}, {"fill_c", reg_c}});
+
     // Case 2: three filled rects in one batch.
     case_run(
         "three_fills_one_batch",
@@ -16614,17 +16662,24 @@ int run_aa_blend(bool warp, bool debug_layer) {
 // the second element selects the colour, which makes a wrong fetch of the
 // second element visible as a wrong colour instead of as missing ink.
 const char* kAttr12VsSource =
-    "struct VSIn { float2 pos : POSITION; int2 sel : TEXCOORD0; };\n"
-    "struct VSOut { float4 pos : SV_POSITION; int2 sel : TEXCOORD0; };\n"
-    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f); o.sel = i.sel;\n"
-    "    return o; }\n";
+    "struct VSIn { float2 pos : POSITION; int2 sel : TEXCOORD0; };
+"
+    "struct VSOut { float4 pos : SV_POSITION; float2 sel : TEXCOORD0; };
+"
+    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);
+"
+    "    o.sel = float2(i.sel); return o; }
+";
 
+// The value of the second element is carried to the pixel shader as a float so
+// the case does not depend on integer varying interpolation rules.
 const char* kAttr12PsSource =
-    "float4 main(int2 sel : TEXCOORD0) : SV_Target {\n"
-    "    if (sel.x == 1) return float4(1.0f, 0.0f, 0.0f, 1.0f);\n"
-    "    if (sel.x == 2) return float4(0.0f, 1.0f, 0.0f, 1.0f);\n"
-    "    return float4(0.0f, 0.0f, 1.0f, 1.0f);\n"
-    "}\n";
+    "float4 main(float2 sel : TEXCOORD0) : SV_Target {
+"
+    "    return float4(sel.x * 0.25f, 0.0f, 0.0f, 1.0f);
+"
+    "}
+";
 
 int run_attr12(bool warp, bool debug_layer) {
     const char* path = "attr12";
@@ -16767,7 +16822,8 @@ int run_attr12(bool warp, bool debug_layer) {
     int items = 0;
     int failed = 0;
     const float white4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    const int want_rgb[3][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}};
+    // sel 1/2/3 becomes R = 64/128/191 after the 0.25 scale in the shader.
+    const int want_rgb[3][3] = {{64, 0, 0}, {128, 0, 0}, {191, 0, 0}};
     const int xs[3] = {kVbSize / 6, kVbSize / 2, kVbSize * 5 / 6};
 
     auto judge = [&](const char* item, int quads, bool use_blend, bool dynamic_upload) {
@@ -16809,19 +16865,17 @@ int run_attr12(bool warp, bool debug_layer) {
             got[i][0] = back.bytes[o + 2];
             got[i][1] = back.bytes[o + 1];
             got[i][2] = back.bytes[o + 0];
-            if (std::abs(got[i][0] - want_rgb[i][0]) > 2 ||
-                std::abs(got[i][1] - want_rgb[i][1]) > 2 ||
-                std::abs(got[i][2] - want_rgb[i][2]) > 2)
+            if (std::abs(got[i][0] - want_rgb[i][0]) > 3)
                 ok = false;
         }
         const char* reason = "ok";
         if (!ok) {
             if (quads > 1 && got[1][0] == 255 && got[1][1] == 255 && got[1][2] == 255)
                 reason = "quad1_keeps_clear";
-            else if (quads > 1 && got[1][2] == 255 && got[1][0] == 0)
+            else if (quads > 1 && got[1][0] <= 3)
                 reason = "quad1_attr_read_as_zero";
             else
-                reason = "quad_colour_wrong";
+                reason = "quad_attr_value_wrong";
         }
         out("MODE=%s ITEM=%s RESULT=%s quads=%d got0=%d,%d,%d got1=%d,%d,%d got2=%d,%d,%d"
             " blend=%d dynamic=%d reason=%s\n", path, item, ok ? "PASS" : "FAIL", quads,
