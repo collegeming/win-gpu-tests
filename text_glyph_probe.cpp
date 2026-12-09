@@ -15747,6 +15747,326 @@ int run_cb_offset(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// rt-mask: per-channel render target write masks (ClearType composition)
+// ---------------------------------------------------------------------------
+// Every earlier mode left RenderTargetWriteMask at ALL. The UMD draw trace of
+// D2D shows blend states with mask 1, 2, 4 and 8: that is how ClearType
+// coverage is composed, one colour channel per pass. A driver that ignores or
+// misapplies the mask loses exactly those passes, so the mask axis is tested
+// alone here: same quad, same shader, only the mask and the colour change.
+const char* kMaskColorPsSource =
+    "cbuffer C : register(b0) { float4 c; };\n"
+    "float4 main() : SV_Target { return c; }\n";
+
+int run_rt_mask(bool warp, bool debug_layer) {
+    const char* path = "rt-mask";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used_vs = nullptr;
+    const char* used_ps = nullptr;
+    HRESULT hr = a8_compile(path, "mask_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used_vs);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "mask_ps", kMaskColorPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used_ps);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    out("MODE=%s TRACE shaders vs=%s ps=%s\n", path, used_vs ? used_vs : "?",
+        used_ps ? used_ps : "?");
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC pos_elem{};
+    pos_elem.SemanticName = "POSITION";
+    pos_elem.SemanticIndex = 0;
+    pos_elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    pos_elem.InputSlot = 0;
+    pos_elem.AlignedByteOffset = 0;
+    pos_elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&pos_elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> vb, ib, cb;
+    if (!create_buffer(path, g.device.Get(), kFullscreen4, sizeof(kFullscreen4),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdx6, sizeof(kIdx6),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(float) * 4,
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+    const UINT stride = 8;
+    const UINT offset = 0;
+    g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
+    g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+    ID3D11Buffer* cbs = cb.Get();
+    g.context->PSSetConstantBuffers(0, 1, &cbs);
+
+    auto make_mask = [&](UINT8 mask, ComPtr<ID3D11BlendState>& state) {
+        D3D11_BLEND_DESC desc{};
+        desc.RenderTarget[0].BlendEnable = FALSE;
+        desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+        desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].RenderTargetWriteMask = mask;
+        const HRESULT hr_state = g.device->CreateBlendState(&desc, state.GetAddressOf());
+        out("MODE=%s stage=create_blend_state mask=0x%x hr=0x%08lx\n", path, mask,
+            static_cast<unsigned long>(hr_state));
+        return SUCCEEDED(hr_state);
+    };
+    ComPtr<ID3D11BlendState> bs_all, bs_rgb, bs_alpha, bs_r, bs_g, bs_b;
+    if (!make_mask(D3D11_COLOR_WRITE_ENABLE_ALL, bs_all) || !make_mask(0x7, bs_rgb) ||
+        !make_mask(0x8, bs_alpha) || !make_mask(0x1, bs_r) || !make_mask(0x2, bs_g) ||
+        !make_mask(0x4, bs_b)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+
+    auto set_color = [&](float r, float gv, float b, float a) {
+        const float c[4] = {r, gv, b, a};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(g.context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return false;
+        memcpy(mapped.pData, c, sizeof(c));
+        g.context->Unmap(cb.Get(), 0);
+        return true;
+    };
+    auto sample = [&](const SmallRead& back, int x, int y, int rgba[4]) {
+        const size_t o = static_cast<size_t>(y) * static_cast<size_t>(back.pitch) +
+                         static_cast<size_t>(x) * 4u;
+        rgba[0] = back.bytes[o + 2];
+        rgba[1] = back.bytes[o + 1];
+        rgba[2] = back.bytes[o + 0];
+        rgba[3] = back.bytes[o + 3];
+    };
+    int items = 0;
+    int failed = 0;
+    auto report = [&](const char* item, const int want[4], const int got[4]) {
+        const bool ok = std::abs(got[0] - want[0]) <= 2 && std::abs(got[1] - want[1]) <= 2 &&
+                        std::abs(got[2] - want[2]) <= 2 && std::abs(got[3] - want[3]) <= 2;
+        const char* reason = "ok";
+        if (!ok) {
+            if (got[0] == 255 && got[1] == 255 && got[2] == 255 && got[3] == 255)
+                reason = "target_unchanged_clear_visible";
+            else if (got[3] != want[3] && got[0] == want[0] && got[1] == want[1] &&
+                     got[2] == want[2])
+                reason = "alpha_channel_wrong";
+            else
+                reason = "channel_value_wrong";
+        }
+        out("MODE=%s ITEM=%s RESULT=%s want=%d,%d,%d,%d got=%d,%d,%d,%d reason=%s\n", path,
+            item, ok ? "PASS" : "FAIL", want[0], want[1], want[2], want[3], got[0], got[1],
+            got[2], got[3], reason);
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+    auto judge_point = [&](const char* item, int cr, int cg, int cbv, int ca,
+                           ID3D11BlendState* state, float r, float gv, float b, float a,
+                           const int want[4]) {
+        ++items;
+        const float clear4[4] = {cr / 255.0f, cg / 255.0f, cbv / 255.0f, ca / 255.0f};
+        g.context->ClearRenderTargetView(rtv.Get(), clear4);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->OMSetBlendState(state, nullptr, 0xffffffff);
+        set_color(r, gv, b, a);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        int got[4] = {0, 0, 0, 0};
+        sample(back, kVbSize / 2, kVbSize / 2, got);
+        report(item, want, got);
+    };
+
+    // A: mask ALL over a black target: every channel takes the shader value.
+    {
+        const int want_all[4] = {255, 255, 255, 255};
+        judge_point("mask_all_channels", 0, 0, 0, 255, bs_all.Get(), 1.0f, 1.0f, 1.0f,
+                    1.0f, want_all);
+    }
+    // B: mask RGB only: colour lands, alpha keeps the cleared 255.
+    {
+        const int want_rgb[4] = {0, 0, 0, 255};
+        judge_point("mask_rgb_only_keeps_alpha", 255, 255, 255, 255, bs_rgb.Get(), 0.0f,
+                    0.0f, 0.0f, 0.0f, want_rgb);
+    }
+    // C: mask alpha only: alpha takes the shader value, colour keeps the clear.
+    {
+        const int want_alpha[4] = {255, 255, 255, 0};
+        judge_point("mask_alpha_only", 255, 255, 255, 255, bs_alpha.Get(), 0.0f, 0.0f,
+                    0.0f, 0.0f, want_alpha);
+    }
+    // D/E/F: one channel each, the ClearType coverage write.
+    {
+        const int want_r[4] = {255, 0, 0, 255};
+        judge_point("mask_r_only", 0, 0, 0, 255, bs_r.Get(), 1.0f, 0.0f, 0.0f, 1.0f,
+                    want_r);
+        const int want_g[4] = {0, 255, 0, 255};
+        judge_point("mask_g_only", 0, 0, 0, 255, bs_g.Get(), 0.0f, 1.0f, 0.0f, 1.0f,
+                    want_g);
+        const int want_b[4] = {0, 0, 255, 255};
+        judge_point("mask_b_only", 0, 0, 0, 255, bs_b.Get(), 0.0f, 0.0f, 1.0f, 1.0f,
+                    want_b);
+    }
+    // G: three passes, one channel each, no Flush between them. This is the
+    // exact ClearType composition shape: if any pass is dropped one channel
+    // stays at the clear value and the white text pixel never forms.
+    {
+        ++items;
+        const float black4[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        g.context->ClearRenderTargetView(rtv.Get(), black4);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->OMSetBlendState(bs_r.Get(), nullptr, 0xffffffff);
+        set_color(1.0f, 0.0f, 0.0f, 1.0f);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->OMSetBlendState(bs_g.Get(), nullptr, 0xffffffff);
+        set_color(0.0f, 1.0f, 0.0f, 1.0f);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->OMSetBlendState(bs_b.Get(), nullptr, 0xffffffff);
+        set_color(0.0f, 0.0f, 1.0f, 1.0f);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=cleartype_three_passes RESULT=FAIL reason=map_read_failed\n",
+                path);
+        } else {
+            int got[4] = {0, 0, 0, 0};
+            sample(back, kVbSize / 2, kVbSize / 2, got);
+            const int want[4] = {255, 255, 255, 255};
+            report("cleartype_three_passes", want, got);
+        }
+    }
+    // H: two rectangles in one batch, each pass confined by a scissor and
+    // writing a different channel. D2D separates glyph cells this way; losing
+    // the second draw leaves its half at the clear colour.
+    {
+        ++items;
+        ComPtr<ID3D11RasterizerState> raster_scissor;
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        rd.ScissorEnable = TRUE;
+        const HRESULT hr_rs =
+            g.device->CreateRasterizerState(&rd, raster_scissor.GetAddressOf());
+        out("MODE=%s stage=create_rasterizer_state scissor=on hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr_rs));
+        const float black4[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        g.context->ClearRenderTargetView(rtv.Get(), black4);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->RSSetState(raster_scissor.Get());
+        D3D11_RECT left{0, 0, kVbSize / 2, kVbSize};
+        D3D11_RECT right{kVbSize / 2, 0, kVbSize, kVbSize};
+        g.context->RSSetScissorRects(1, &left);
+        g.context->OMSetBlendState(bs_r.Get(), nullptr, 0xffffffff);
+        set_color(1.0f, 0.0f, 0.0f, 1.0f);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->RSSetScissorRects(1, &right);
+        g.context->OMSetBlendState(bs_b.Get(), nullptr, 0xffffffff);
+        set_color(0.0f, 0.0f, 1.0f, 1.0f);
+        g.context->DrawIndexed(6, 0, 0);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=two_scissor_masks RESULT=FAIL reason=map_read_failed\n",
+                path);
+        } else {
+            int left_got[4] = {0, 0, 0, 0};
+            int right_got[4] = {0, 0, 0, 0};
+            sample(back, kVbSize / 4, kVbSize / 2, left_got);
+            sample(back, kVbSize * 3 / 4, kVbSize / 2, right_got);
+            const int left_want[4] = {255, 0, 0, 255};
+            const int right_want[4] = {0, 0, 255, 255};
+            report("two_scissor_masks_left", left_want, left_got);
+            ++items;
+            report("two_scissor_masks_right", right_want, right_got);
+        }
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 1 : 0;
+}
+
 int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "a8-upload") return run_a8_upload(warp, debug_layer);
     if (mode == "rt-to-srv") return run_rt_to_srv(warp, debug_layer);
@@ -15789,6 +16109,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "int-attribs") return run_int_attribs(warp, debug_layer);
     if (mode == "srv-offset") return run_srv_offset(warp, debug_layer);
     if (mode == "cb-offset") return run_cb_offset(warp, debug_layer);
+    if (mode == "rt-mask") return run_rt_mask(warp, debug_layer);
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
     if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
@@ -16067,6 +16388,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("srv-offset");
             } else if (value == L"cb-offset") {
                 modes.push_back("cb-offset");
+            } else if (value == L"rt-mask") {
+                modes.push_back("rt-mask");
             } else {
                 out("invalid --mode=%s\n", utf8(value.c_str()).c_str());
                 usage();
