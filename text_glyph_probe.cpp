@@ -16621,6 +16621,80 @@ int run_quad_many(bool warp, bool debug_layer) {
         }
     }
 
+    auto check_ink = [&](const char* item, const SmallRead& back) {
+        ++items;
+        bool ok = back.ok;
+        int got[3] = {0, 0, 0};
+        for (int i = 0; i < 3 && ok; ++i) {
+            const size_t o = static_cast<size_t>(kVbSize / 2) *
+                                 static_cast<size_t>(back.pitch) +
+                             static_cast<size_t>(xs[i]) * 4u;
+            got[i] = back.bytes[o + 2];
+            if (got[i] < 200) ok = false;
+        }
+        out("MODE=%s ITEM=%s RESULT=%s got_r=%d,%d,%d reason=%s\n", path, item,
+            ok ? "PASS" : "FAIL", got[0], got[1], got[2],
+            ok ? "ok" : "some_third_has_no_ink");
+        if (!ok) { ++failed; ++g_failures; }
+    };
+
+    // F: the dynamic buffer is written only through Map(WRITE_NO_OVERWRITE),
+    // never discarded. D2D writes its batch buffer exactly this way.
+    {
+        begin();
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT mhr = g.context->Map(vb_dyn.Get(), 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0,
+                                     &mapped);
+        if (FAILED(mhr)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=nwo_only_write18 RESULT=FAIL reason=map_hr=0x%08lx\n",
+                path, static_cast<unsigned long>(mhr));
+        } else {
+            memcpy(mapped.pData, kThirds6, sizeof(kThirds6));
+            g.context->Unmap(vb_dyn.Get(), 0);
+            g.context->IASetVertexBuffers(0, 1, vb_dyn.GetAddressOf(), &stride, &offset);
+            set_color(1.0f, 1.0f, 1.0f, 1.0f);
+            g.context->Draw(18, 0);
+            check_ink("nwo_only_write18", read_back());
+        }
+    }
+
+    // G: same write again, but the middle quad is moved right so a visible
+    // update proves the second NO_OVERWRITE write reaches the GPU.
+    {
+        float moved[18] = {};
+        memcpy(moved, kThirds6, sizeof(kThirds6));
+        for (int v = 6; v < 12; ++v) moved[v * 2 + 0] += 0.30f;
+        begin();
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT mhr = g.context->Map(vb_dyn.Get(), 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0,
+                                     &mapped);
+        if (FAILED(mhr)) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=nwo_rewrite_moved RESULT=FAIL reason=map_hr=0x%08lx\n",
+                path, static_cast<unsigned long>(mhr));
+        } else {
+            memcpy(mapped.pData, moved, sizeof(moved));
+            g.context->Unmap(vb_dyn.Get(), 0);
+            g.context->IASetVertexBuffers(0, 1, vb_dyn.GetAddressOf(), &stride, &offset);
+            set_color(1.0f, 1.0f, 1.0f, 1.0f);
+            g.context->Draw(18, 0);
+            const SmallRead back = read_back();
+            ++items;
+            const size_t o_old = static_cast<size_t>(kVbSize / 2) *
+                                     static_cast<size_t>(back.pitch) +
+                                 static_cast<size_t>(kVbSize / 2 - 8) * 4u;
+            const bool ok = back.ok && back.bytes[o_old + 2] == 0;
+            out("MODE=%s ITEM=nwo_rewrite_moved RESULT=%s old_pixel_r=%u reason=%s\n",
+                path, ok ? "PASS" : "FAIL",
+                back.ok ? static_cast<unsigned>(back.bytes[o_old + 2]) : 0u,
+                ok ? "ok" : "old_position_still_inked");
+            if (!ok) { ++failed; ++g_failures; }
+        }
+    }
+
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 1 : 0;
 }
