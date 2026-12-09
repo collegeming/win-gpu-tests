@@ -16390,6 +16390,220 @@ int run_quad_many(bool warp, bool debug_layer) {
     return failed ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// aa-blend: the exact state combination D2D uses for an antialiased fill batch
+// ---------------------------------------------------------------------------
+// The UMD trace shows the failing batch as: blend enabled with
+// SrcAlpha/InvSrcAlpha, RenderTargetWriteMask = 0x7 (alpha not written), a
+// 12-byte vertex stride and one non-indexed Draw(12) for two rectangles.
+// Earlier modes tested blending with mask ALL and masks with blending off, so
+// this combination is tested here on its own.
+int run_aa_blend(bool warp, bool debug_layer) {
+    const char* path = "aa-blend";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used_vs = nullptr;
+    const char* used_ps = nullptr;
+    HRESULT hr = a8_compile(path, "ab_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used_vs);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "ab_ps", kMaskColorPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used_ps);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC pos_elem{};
+    pos_elem.SemanticName = "POSITION";
+    pos_elem.SemanticIndex = 0;
+    pos_elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    pos_elem.InputSlot = 0;
+    pos_elem.AlignedByteOffset = 0;
+    pos_elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&pos_elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ComPtr<ID3D11Buffer> vb, ib, cb;
+    static const unsigned short kIdent12[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    // Only the first two thirds are drawn here: 12 vertices, no index buffer.
+    if (!create_buffer(path, g.device.Get(), kThirds6, sizeof(kThirds6),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), kIdent12, sizeof(kIdent12),
+                       D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, ib) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(float) * 4,
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+    const UINT stride = 8;
+    const UINT offset = 0;
+    ID3D11Buffer* cbs = cb.Get();
+    g.context->PSSetConstantBuffers(0, 1, &cbs);
+
+    auto make_blend = [&](bool enable, UINT8 mask, ComPtr<ID3D11BlendState>& state) {
+        D3D11_BLEND_DESC desc{};
+        desc.RenderTarget[0].BlendEnable = enable ? TRUE : FALSE;
+        desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].RenderTargetWriteMask = mask;
+        const HRESULT hr_state = g.device->CreateBlendState(&desc, state.GetAddressOf());
+        out("MODE=%s stage=create_blend_state enable=%d mask=0x%x hr=0x%08lx\n", path,
+            enable ? 1 : 0, mask, static_cast<unsigned long>(hr_state));
+        return SUCCEEDED(hr_state);
+    };
+    ComPtr<ID3D11BlendState> bs_off_f, bs_on_f, bs_on_7, bs_on_8;
+    if (!make_blend(false, 0xf, bs_off_f) || !make_blend(true, 0xf, bs_on_f) ||
+        !make_blend(true, 0x7, bs_on_7) || !make_blend(true, 0x8, bs_on_8)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+
+    auto set_color = [&](float a) {
+        const float c[4] = {0.0f, 0.0f, 0.0f, a};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(g.context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return false;
+        memcpy(mapped.pData, c, sizeof(c));
+        g.context->Unmap(cb.Get(), 0);
+        return true;
+    };
+
+    int items = 0;
+    int failed = 0;
+    const float white4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    auto judge = [&](const char* item, ID3D11BlendState* state, float alpha, bool indexed,
+                     int draws) {
+        ++items;
+        g.context->ClearRenderTargetView(rtv.Get(), white4);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->OMSetBlendState(state, nullptr, 0xffffffff);
+        g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
+        set_color(alpha);
+        if (indexed) {
+            g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+            if (draws == 1) {
+                g.context->DrawIndexed(12, 0, 0);
+            } else {
+                g.context->DrawIndexed(6, 0, 0);
+                g.context->DrawIndexed(6, 6, 0);
+            }
+        } else {
+            g.context->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
+            if (draws == 1) {
+                g.context->Draw(12, 0);
+            } else {
+                g.context->Draw(6, 0);
+                g.context->Draw(6, 6);
+            }
+        }
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        // Left third and middle third: each must carry ink for its quad.
+        auto dark_at = [&](int x) {
+            const PixelStats s = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize,
+                                         RECT{x - 8, kVbSize / 2 - 8, x + 8,
+                                              kVbSize / 2 + 8});
+            return s.dark;
+        };
+        const long long left = dark_at(kVbSize / 6);
+        const long long mid = dark_at(kVbSize / 2);
+        const bool ok = left > 100 && mid > 100;
+        const char* reason = ok ? "ok" : (mid <= 100 ? "second_quad_lost" : "first_quad_lost");
+        out("MODE=%s ITEM=%s RESULT=%s left_dark=%lld mid_dark=%lld alpha=%.2f indexed=%d"
+            " draws=%d reason=%s\n", path, item, ok ? "PASS" : "FAIL", left, mid,
+            static_cast<double>(alpha), indexed ? 1 : 0, draws, reason);
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    judge("blend_off_mask_f_12verts", bs_off_f.Get(), 1.0f, false, 1);
+    judge("blend_on_mask_f_12verts", bs_on_f.Get(), 1.0f, false, 1);
+    judge("blend_on_mask_7_12verts", bs_on_7.Get(), 1.0f, false, 1);
+    judge("blend_on_mask_7_half_alpha", bs_on_7.Get(), 0.5f, false, 1);
+    judge("blend_on_mask_8_12verts", bs_on_8.Get(), 1.0f, false, 1);
+    judge("blend_on_mask_7_two_draws", bs_on_7.Get(), 1.0f, false, 2);
+    judge("blend_on_mask_7_indexed12", bs_on_7.Get(), 1.0f, true, 1);
+    judge("blend_on_mask_f_indexed12", bs_on_f.Get(), 1.0f, true, 1);
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 1 : 0;
+}
+
 int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "a8-upload") return run_a8_upload(warp, debug_layer);
     if (mode == "rt-to-srv") return run_rt_to_srv(warp, debug_layer);
@@ -16434,6 +16648,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "cb-offset") return run_cb_offset(warp, debug_layer);
     if (mode == "rt-mask") return run_rt_mask(warp, debug_layer);
     if (mode == "quad-many") return run_quad_many(warp, debug_layer);
+    if (mode == "aa-blend") return run_aa_blend(warp, debug_layer);
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
     if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
@@ -16716,6 +16931,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("rt-mask");
             } else if (value == L"quad-many") {
                 modes.push_back("quad-many");
+            } else if (value == L"aa-blend") {
+                modes.push_back("aa-blend");
             } else {
                 out("invalid --mode=%s\n", utf8(value.c_str()).c_str());
                 usage();
