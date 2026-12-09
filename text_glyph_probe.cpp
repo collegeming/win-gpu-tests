@@ -17508,6 +17508,29 @@ int run_attr2(bool warp, bool debug_layer) {
     return failed ? 1 : 0;
 }
 
+// attr12: the exact vertex layout D2D binds for a fill batch
+// ---------------------------------------------------------------------------
+// The UMD trace of the failing batch reports stride 12 with two per-vertex
+// elements: POSITION R32G32_FLOAT at offset 0 and a four-byte element at
+// offset 8 whose DXGI format code is 38 (R16G16_SINT). Every earlier multi-quad
+// case used stride 8 and a single element, so this layout is reproduced here:
+// the second element selects the colour, which makes a wrong fetch of the
+// second element visible as a wrong colour instead of as missing ink.
+const char* kAttr12VsSource =
+    "struct VSIn { float2 pos : POSITION; int2 sel : TEXCOORD0; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float2 sel : TEXCOORD0; };\n"
+    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    o.sel = float2(i.sel); return o; }\n"
+    ;
+
+// The second element travels to the pixel shader as a float so the case does
+// not depend on integer varying interpolation rules.
+const char* kAttr12PsSource =
+    "float4 main(float2 sel : TEXCOORD0) : SV_Target {\n"
+    "    return float4(sel.x * 0.25f, 0.0f, 0.0f, 1.0f);\n"
+    "}\n"
+    ;
+
 int run_attr12(bool warp, bool debug_layer) {
     const char* path = "attr12";
     Gpu g;
