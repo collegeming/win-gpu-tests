@@ -16604,6 +16604,246 @@ int run_aa_blend(bool warp, bool debug_layer) {
     return failed ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// attr12: the exact vertex layout D2D binds for a fill batch
+// ---------------------------------------------------------------------------
+// The UMD trace of the failing batch reports stride 12 with two per-vertex
+// elements: POSITION R32G32_FLOAT at offset 0 and a four-byte element at
+// offset 8 whose DXGI format code is 38 (R16G16_SINT). Every earlier multi-quad
+// case used stride 8 and a single element, so this layout is reproduced here:
+// the second element selects the colour, which makes a wrong fetch of the
+// second element visible as a wrong colour instead of as missing ink.
+const char* kAttr12VsSource =
+    "struct VSIn { float2 pos : POSITION; int2 sel : TEXCOORD0; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; int2 sel : TEXCOORD0; };\n"
+    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f); o.sel = i.sel;\n"
+    "    return o; }\n";
+
+const char* kAttr12PsSource =
+    "float4 main(int2 sel : TEXCOORD0) : SV_Target {\n"
+    "    if (sel.x == 1) return float4(1.0f, 0.0f, 0.0f, 1.0f);\n"
+    "    if (sel.x == 2) return float4(0.0f, 1.0f, 0.0f, 1.0f);\n"
+    "    return float4(0.0f, 0.0f, 1.0f, 1.0f);\n"
+    "}\n";
+
+int run_attr12(bool warp, bool debug_layer) {
+    const char* path = "attr12";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used_vs = nullptr;
+    const char* used_ps = nullptr;
+    HRESULT hr = a8_compile(path, "at12_vs", kAttr12VsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used_vs);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "at12_ps", kAttr12PsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used_ps);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    out("MODE=%s TRACE shaders vs=%s ps=%s\n", path, used_vs ? used_vs : "?",
+        used_ps ? used_ps : "?");
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elems[2] = {};
+    elems[0].SemanticName = "POSITION";
+    elems[0].Format = DXGI_FORMAT_R32G32_FLOAT;
+    elems[0].AlignedByteOffset = 0;
+    elems[0].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    elems[1].SemanticName = "TEXCOORD";
+    elems[1].SemanticIndex = 0;
+    elems[1].Format = DXGI_FORMAT_R16G16_SINT;
+    elems[1].AlignedByteOffset = 8;
+    elems[1].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(elems, 2, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = 0x7;
+    ComPtr<ID3D11BlendState> blend;
+    hr = g.device->CreateBlendState(&bd, blend.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+
+    // 6 vertices per quad, 12 bytes per vertex: position (8) + int16x2 (4).
+    struct Vertex {
+        float x, y;
+        short sel[2];
+    };
+    Vertex verts[18] = {};
+    for (int q = 0; q < 3; ++q) {
+        const float x0 = -1.0f + static_cast<float>(q) * 0.6667f;
+        const float x1 = -1.0f + static_cast<float>(q + 1) * 0.6667f;
+        const float pos6[12] = {x0, -1.0f, x0, 1.0f, x1, -1.0f,
+                                x1, -1.0f, x0, 1.0f, x1, 1.0f};
+        for (int v = 0; v < 6; ++v) {
+            verts[q * 6 + v].x = pos6[v * 2 + 0];
+            verts[q * 6 + v].y = pos6[v * 2 + 1];
+            verts[q * 6 + v].sel[0] = static_cast<short>(q + 1);
+            verts[q * 6 + v].sel[1] = 0;
+        }
+    }
+
+    ComPtr<ID3D11Buffer> vb, vb_dyn;
+    if (!create_buffer(path, g.device.Get(), verts, sizeof(verts),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(verts),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DYNAMIC, vb_dyn)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+    const UINT stride = 12;
+    const UINT offset = 0;
+
+    int items = 0;
+    int failed = 0;
+    const float white4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const int want_rgb[3][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}};
+    const int xs[3] = {kVbSize / 6, kVbSize / 2, kVbSize * 5 / 6};
+
+    auto judge = [&](const char* item, int quads, bool use_blend, bool dynamic_upload) {
+        ++items;
+        ID3D11Buffer* buffer = vb.Get();
+        if (dynamic_upload) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(g.context->Map(vb_dyn.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
+                                      &mapped))) {
+                ++failed;
+                ++g_failures;
+                out("MODE=%s ITEM=%s RESULT=FAIL reason=map_write_failed\n", path, item);
+                return;
+            }
+            memcpy(mapped.pData, verts, sizeof(verts));
+            g.context->Unmap(vb_dyn.Get(), 0);
+            buffer = vb_dyn.Get();
+        }
+        g.context->ClearRenderTargetView(rtv.Get(), white4);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->OMSetBlendState(use_blend ? blend.Get() : nullptr, nullptr, 0xffffffff);
+        g.context->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+        g.context->Draw(static_cast<UINT>(quads * 6), 0);
+        g.context->Flush();
+        const SmallRead back = small_read(path, g.context.Get(), tex.Get(), staging.Get(),
+                                          kVbSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
+            return;
+        }
+        bool ok = true;
+        int got[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+        for (int i = 0; i < quads; ++i) {
+            const size_t o = static_cast<size_t>(kVbSize / 2) *
+                                 static_cast<size_t>(back.pitch) +
+                             static_cast<size_t>(xs[i]) * 4u;
+            got[i][0] = back.bytes[o + 2];
+            got[i][1] = back.bytes[o + 1];
+            got[i][2] = back.bytes[o + 0];
+            if (std::abs(got[i][0] - want_rgb[i][0]) > 2 ||
+                std::abs(got[i][1] - want_rgb[i][1]) > 2 ||
+                std::abs(got[i][2] - want_rgb[i][2]) > 2)
+                ok = false;
+        }
+        const char* reason = "ok";
+        if (!ok) {
+            if (quads > 1 && got[1][0] == 255 && got[1][1] == 255 && got[1][2] == 255)
+                reason = "quad1_keeps_clear";
+            else if (quads > 1 && got[1][2] == 255 && got[1][0] == 0)
+                reason = "quad1_attr_read_as_zero";
+            else
+                reason = "quad_colour_wrong";
+        }
+        out("MODE=%s ITEM=%s RESULT=%s quads=%d got0=%d,%d,%d got1=%d,%d,%d got2=%d,%d,%d"
+            " blend=%d dynamic=%d reason=%s\n", path, item, ok ? "PASS" : "FAIL", quads,
+            got[0][0], got[0][1], got[0][2], got[1][0], got[1][1], got[1][2], got[2][0],
+            got[2][1], got[2][2], use_blend ? 1 : 0, dynamic_upload ? 1 : 0, reason);
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    judge("attr12_draw12_2quads", 2, false, false);
+    judge("attr12_draw12_2quads_blend", 2, true, false);
+    judge("attr12_draw18_3quads", 3, false, false);
+    judge("attr12_draw18_3quads_blend", 3, true, false);
+    judge("attr12_draw12_dynamic_blend", 2, true, true);
+    judge("attr12_draw18_dynamic_blend", 3, true, true);
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 1 : 0;
+}
+
 int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "a8-upload") return run_a8_upload(warp, debug_layer);
     if (mode == "rt-to-srv") return run_rt_to_srv(warp, debug_layer);
@@ -16649,6 +16889,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "rt-mask") return run_rt_mask(warp, debug_layer);
     if (mode == "quad-many") return run_quad_many(warp, debug_layer);
     if (mode == "aa-blend") return run_aa_blend(warp, debug_layer);
+    if (mode == "attr12") return run_attr12(warp, debug_layer);
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
     if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
@@ -16933,6 +17174,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("quad-many");
             } else if (value == L"aa-blend") {
                 modes.push_back("aa-blend");
+            } else if (value == L"attr12") {
+                modes.push_back("attr12");
             } else {
                 out("invalid --mode=%s\n", utf8(value.c_str()).c_str());
                 usage();
