@@ -16844,6 +16844,278 @@ int run_attr12(bool warp, bool debug_layer) {
     return failed ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// vb-append: a batch vertex buffer filled by several Map calls
+// ---------------------------------------------------------------------------
+// D2D fills its batch buffer as primitives arrive and then issues a single
+// Draw(6N), which means the buffer is written in pieces: the first piece with
+// WRITE_DISCARD and the following ones with WRITE_NO_OVERWRITE at increasing
+// offsets. Every multi-quad case so far uploaded the buffer in one go, so this
+// append pattern is the last untested part of the D2D geometry path.
+int run_vb_append(bool warp, bool debug_layer) {
+    const char* path = "vb-append";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used_vs = nullptr;
+    const char* used_ps = nullptr;
+    HRESULT hr = a8_compile(path, "va_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used_vs);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "va_ps", kMaskColorPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used_ps);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    out("MODE=%s TRACE shaders vs=%s ps=%s\n", path, used_vs ? used_vs : "?",
+        used_ps ? used_ps : "?");
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC pos_elem{};
+    pos_elem.SemanticName = "POSITION";
+    pos_elem.SemanticIndex = 0;
+    pos_elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    pos_elem.InputSlot = 0;
+    pos_elem.AlignedByteOffset = 0;
+    pos_elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&pos_elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    const UINT stride = 8;
+    const UINT offset = 0;
+    const UINT quad_bytes = 6 * stride;
+
+    ComPtr<ID3D11Buffer> vb_dyn, vb_default, cb;
+    if (!create_buffer(path, g.device.Get(), nullptr, sizeof(kThirds6),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DYNAMIC, vb_dyn) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(kThirds6),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb_default) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(float) * 4,
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+    ID3D11Buffer* cbs = cb.Get();
+    g.context->PSSetConstantBuffers(0, 1, &cbs);
+
+    auto set_color = [&](const float* c) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(g.context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return false;
+        memcpy(mapped.pData, c, sizeof(float) * 4);
+        g.context->Unmap(cb.Get(), 0);
+        return true;
+    };
+    // Writes one quad into the dynamic buffer: first piece with WRITE_DISCARD,
+    // every later piece with WRITE_NO_OVERWRITE at its own offset.
+    auto append_quad = [&](int quad, bool first, D3D11_MAP mode) -> bool {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(g.context->Map(vb_dyn.Get(), 0, mode, 0, &mapped))) return false;
+        BYTE* dst = static_cast<BYTE*>(mapped.pData) +
+                    static_cast<size_t>(quad) * quad_bytes;
+        memcpy(dst, kThirds6 + quad * 12, quad_bytes);
+        g.context->Unmap(vb_dyn.Get(), 0);
+        (void)first;
+        return true;
+    };
+    auto update_quad = [&](int quad) -> bool {
+        D3D11_BOX box{};
+        box.left = static_cast<UINT>(quad * quad_bytes);
+        box.right = box.left + quad_bytes;
+        box.top = 0;
+        box.bottom = 1;
+        box.front = 0;
+        box.back = 1;
+        g.context->UpdateSubresource(vb_default.Get(), 0, &box, kThirds6 + quad * 12, 0, 0);
+        return true;
+    };
+
+    int items = 0;
+    int failed = 0;
+    const float black4[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float white4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const int xs[3] = {kVbSize / 6, kVbSize / 2, kVbSize * 5 / 6};
+
+    auto judge = [&](const char* item, const SmallRead& back, int quads) {
+        ++items;
+        int dark[3] = {0, 0, 0};
+        for (int i = 0; i < 3; ++i) {
+            RECT r{kVbSize / 6 * i, kVbSize / 2 - 8, kVbSize / 6 * (i + 1),
+                   kVbSize / 2 + 8};
+            dark[i] = analyze(back.bytes, back.pitch, kVbSize, kVbSize, r).dark;
+        }
+        bool ok = true;
+        for (int i = 0; i < quads; ++i)
+            if (dark[i] < 100) ok = false;
+        const char* reason = "ok";
+        if (!ok) {
+            if (dark[1] < 100) reason = "quad1_lost";
+            else if (dark[2] < 100) reason = "quad2_lost";
+            else reason = "quad0_lost";
+        }
+        out("MODE=%s ITEM=%s RESULT=%s quads=%d dark0=%d dark1=%d dark2=%d reason=%s\n",
+            path, item, ok ? "PASS" : "FAIL", quads, dark[0], dark[1], dark[2], reason);
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    auto begin = [&](ID3D11Buffer* vb) {
+        g.context->ClearRenderTargetView(rtv.Get(), white4);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    };
+    auto read_back = [&]() {
+        g.context->Flush();
+        return small_read(path, g.context.Get(), tex.Get(), staging.Get(), kVbSize, 4);
+    };
+
+    // A: two appends (DISCARD then NO_OVERWRITE) and one Draw(12).
+    {
+        begin(vb_dyn.Get());
+        set_color(black4);
+        append_quad(0, true, D3D11_MAP_WRITE_DISCARD);
+        append_quad(1, false, D3D11_MAP_WRITE_NO_OVERWRITE);
+        g.context->Draw(12, 0);
+        const SmallRead back = read_back();
+        if (back.ok) judge("append_nooverwrite_two_draw12", back, 2);
+        else {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=append_nooverwrite_two_draw12 RESULT=FAIL reason=map_read_failed\n",
+                path);
+        }
+    }
+    // B: three appends and one Draw(18).
+    {
+        begin(vb_dyn.Get());
+        append_quad(0, true, D3D11_MAP_WRITE_DISCARD);
+        append_quad(1, false, D3D11_MAP_WRITE_NO_OVERWRITE);
+        append_quad(2, false, D3D11_MAP_WRITE_NO_OVERWRITE);
+        g.context->Draw(18, 0);
+        const SmallRead back = read_back();
+        if (back.ok) judge("append_nooverwrite_three_draw18", back, 3);
+        else {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=append_nooverwrite_three_draw18 RESULT=FAIL reason=map_read_failed\n",
+                path);
+        }
+    }
+    // C: append, draw, append, draw — the non-batched shape.
+    {
+        begin(vb_dyn.Get());
+        append_quad(0, true, D3D11_MAP_WRITE_DISCARD);
+        g.context->Draw(6, 0);
+        append_quad(1, false, D3D11_MAP_WRITE_NO_OVERWRITE);
+        g.context->Draw(6, 6);
+        const SmallRead back = read_back();
+        if (back.ok) judge("append_nooverwrite_two_draws", back, 2);
+        else {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=append_nooverwrite_two_draws RESULT=FAIL reason=map_read_failed\n",
+                path);
+        }
+    }
+    // D: the same two pieces through UpdateSubresource on a DEFAULT buffer.
+    {
+        begin(vb_default.Get());
+        update_quad(0);
+        update_quad(1);
+        g.context->Draw(12, 0);
+        const SmallRead back = read_back();
+        if (back.ok) judge("updatesubresource_two_draw12", back, 2);
+        else {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=updatesubresource_two_draw12 RESULT=FAIL reason=map_read_failed\n",
+                path);
+        }
+    }
+    // E: one DISCARD that writes both quads, as a control.
+    {
+        begin(vb_dyn.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(g.context->Map(vb_dyn.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
+                                     &mapped))) {
+            memcpy(mapped.pData, kThirds6, 12 * stride);
+            g.context->Unmap(vb_dyn.Get(), 0);
+        }
+        g.context->Draw(12, 0);
+        const SmallRead back = read_back();
+        if (back.ok) judge("one_discard_two_draw12", back, 2);
+        else {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=one_discard_two_draw12 RESULT=FAIL reason=map_read_failed\n",
+                path);
+        }
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 1 : 0;
+}
+
 int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "a8-upload") return run_a8_upload(warp, debug_layer);
     if (mode == "rt-to-srv") return run_rt_to_srv(warp, debug_layer);
@@ -16890,6 +17162,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "quad-many") return run_quad_many(warp, debug_layer);
     if (mode == "aa-blend") return run_aa_blend(warp, debug_layer);
     if (mode == "attr12") return run_attr12(warp, debug_layer);
+    if (mode == "vb-append") return run_vb_append(warp, debug_layer);
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
     if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
@@ -17176,6 +17449,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("aa-blend");
             } else if (value == L"attr12") {
                 modes.push_back("attr12");
+            } else if (value == L"vb-append") {
+                modes.push_back("vb-append");
             } else {
                 out("invalid --mode=%s\n", utf8(value.c_str()).c_str());
                 usage();
