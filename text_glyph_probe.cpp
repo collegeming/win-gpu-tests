@@ -17054,7 +17054,7 @@ int run_vb_append(bool warp, bool debug_layer) {
         for (int i = 0; i < 3; ++i) {
             RECT r{kVbSize / 6 * i, kVbSize / 2 - 8, kVbSize / 6 * (i + 1),
                    kVbSize / 2 + 8};
-            dark[i] = analyze(back.bytes, back.pitch, kVbSize, kVbSize, r).dark;
+            dark[i] = analyze(back.bytes.data(), back.pitch, kVbSize, kVbSize, r).dark;
         }
         bool ok = true;
         for (int i = 0; i < quads; ++i)
