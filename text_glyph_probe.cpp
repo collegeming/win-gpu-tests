@@ -16659,24 +16659,19 @@ int run_aa_blend(bool warp, bool debug_layer) {
 // the second element selects the colour, which makes a wrong fetch of the
 // second element visible as a wrong colour instead of as missing ink.
 const char* kAttr12VsSource =
-    "struct VSIn { float2 pos : POSITION; int2 sel : TEXCOORD0; };
-"
-    "struct VSOut { float4 pos : SV_POSITION; float2 sel : TEXCOORD0; };
-"
-    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);
-"
-    "    o.sel = float2(i.sel); return o; }
-";
+    "struct VSIn { float2 pos : POSITION; int2 sel : TEXCOORD0; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float2 sel : TEXCOORD0; };\n"
+    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    o.sel = float2(i.sel); return o; }\n"
+    ;
 
-// The value of the second element is carried to the pixel shader as a float so
-// the case does not depend on integer varying interpolation rules.
+// The second element travels to the pixel shader as a float so the case does
+// not depend on integer varying interpolation rules.
 const char* kAttr12PsSource =
-    "float4 main(float2 sel : TEXCOORD0) : SV_Target {
-"
-    "    return float4(sel.x * 0.25f, 0.0f, 0.0f, 1.0f);
-"
-    "}
-";
+    "float4 main(float2 sel : TEXCOORD0) : SV_Target {\n"
+    "    return float4(sel.x * 0.25f, 0.0f, 0.0f, 1.0f);\n"
+    "}\n"
+    ;
 
 int run_attr12(bool warp, bool debug_layer) {
     const char* path = "attr12";
