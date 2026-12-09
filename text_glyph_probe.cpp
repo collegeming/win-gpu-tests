@@ -16067,6 +16067,329 @@ int run_rt_mask(bool warp, bool debug_layer) {
     return failed ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// quad-many: non-indexed draws that carry more than one quad
+// ---------------------------------------------------------------------------
+// Every earlier multi-primitive case drew with an index buffer. The UMD draw
+// trace of D2D shows the fill batches as plain Draw(12)/Draw(18): six vertices
+// per rectangle, no index buffer, and a blend state change in between. The
+// suite never issued a non-indexed draw of more than one quad, so that shape is
+// tested here with three colour-coded thirds of the target.
+const float kThirds6[] = {
+    // quad 0 (red)
+    -1.0f, -1.0f, -1.0f, 1.0f, -0.3333f, -1.0f,
+    -0.3333f, -1.0f, -1.0f, 1.0f, -0.3333f, 1.0f,
+    // quad 1 (green)
+    -0.3333f, -1.0f, -0.3333f, 1.0f, 0.3333f, -1.0f,
+    0.3333f, -1.0f, -0.3333f, 1.0f, 0.3333f, 1.0f,
+    // quad 2 (blue)
+    0.3333f, -1.0f, 0.3333f, 1.0f, 1.0f, -1.0f,
+    1.0f, -1.0f, 0.3333f, 1.0f, 1.0f, 1.0f,
+};
+
+int run_quad_many(bool warp, bool debug_layer) {
+    const char* path = "quad-many";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    const char* used_vs = nullptr;
+    const char* used_ps = nullptr;
+    HRESULT hr = a8_compile(path, "qm_vs", kQuadVsSource, "vs_5_0", "vs_4_0",
+                            vs_blob.GetAddressOf(), &used_vs);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "qm_ps", kMaskColorPsSource, "ps_5_0", "ps_4_0",
+                        ps_blob.GetAddressOf(), &used_ps);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+    out("MODE=%s TRACE shaders vs=%s ps=%s\n", path, used_vs ? used_vs : "?",
+        used_ps ? used_ps : "?");
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                      vs_blob->GetBufferSize(), nullptr,
+                                      vs.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                         ps_blob->GetBufferSize(), nullptr,
+                                         ps.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_object_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC pos_elem{};
+    pos_elem.SemanticName = "POSITION";
+    pos_elem.SemanticIndex = 0;
+    pos_elem.Format = DXGI_FORMAT_R32G32_FLOAT;
+    pos_elem.InputSlot = 0;
+    pos_elem.AlignedByteOffset = 0;
+    pos_elem.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(&pos_elem, 1, vs_blob->GetBufferPointer(),
+                                     vs_blob->GetBufferSize(), layout.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=input_layout_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kVbSize,
+                       D3D11_BIND_RENDER_TARGET, tex, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    if (!small_pipeline(path, g, kVbSize, vs.Get())) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=state_create_failed\n", path);
+        return 2;
+    }
+    g.context->IASetInputLayout(layout.Get());
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ComPtr<ID3D11Buffer> vb_static, vb_dyn, cb;
+    if (!create_buffer(path, g.device.Get(), kThirds6, sizeof(kThirds6),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, vb_static) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(kThirds6),
+                       D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DYNAMIC, vb_dyn) ||
+        !create_buffer(path, g.device.Get(), nullptr, sizeof(float) * 4,
+                       D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, cb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=buffer_create_failed\n", path);
+        return 2;
+    }
+    const UINT stride = 8;
+    const UINT offset = 0;
+    ID3D11Buffer* cbs = cb.Get();
+    g.context->PSSetConstantBuffers(0, 1, &cbs);
+
+    auto make_mask = [&](UINT8 mask, ComPtr<ID3D11BlendState>& state) {
+        D3D11_BLEND_DESC desc{};
+        desc.RenderTarget[0].BlendEnable = FALSE;
+        desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+        desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].RenderTargetWriteMask = mask;
+        return SUCCEEDED(g.device->CreateBlendState(&desc, state.GetAddressOf()));
+    };
+    ComPtr<ID3D11BlendState> bs_all, bs_rgb;
+    if (!make_mask(D3D11_COLOR_WRITE_ENABLE_ALL, bs_all) || !make_mask(0x7, bs_rgb)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=blend_create_failed\n", path);
+        return 2;
+    }
+
+    auto set_color = [&](float r, float gv, float b, float a) {
+        const float c[4] = {r, gv, b, a};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(g.context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return false;
+        memcpy(mapped.pData, c, sizeof(c));
+        g.context->Unmap(cb.Get(), 0);
+        return true;
+    };
+    auto upload_dynamic = [&]() {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(g.context->Map(vb_dyn.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return false;
+        memcpy(mapped.pData, kThirds6, sizeof(kThirds6));
+        g.context->Unmap(vb_dyn.Get(), 0);
+        return true;
+    };
+
+    int items = 0;
+    int failed = 0;
+    const float colors[3][4] = {{1.0f, 0.0f, 0.0f, 1.0f},
+                                {0.0f, 1.0f, 0.0f, 1.0f},
+                                {0.0f, 0.0f, 1.0f, 1.0f}};
+    const int want[3][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}};
+    const int xs[3] = {kVbSize / 6, kVbSize / 2, kVbSize * 5 / 6};
+
+    auto report_case = [&](const char* item, const SmallRead& back, int quads) {
+        ++items;
+        bool ok = true;
+        int got[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+        for (int i = 0; i < quads; ++i) {
+            const size_t o = static_cast<size_t>(kVbSize / 2) *
+                                 static_cast<size_t>(back.pitch) +
+                             static_cast<size_t>(xs[i]) * 4u;
+            got[i][0] = back.bytes[o + 2];
+            got[i][1] = back.bytes[o + 1];
+            got[i][2] = back.bytes[o + 0];
+            if (std::abs(got[i][0] - want[i][0]) > 2 || std::abs(got[i][1] - want[i][1]) > 2 ||
+                std::abs(got[i][2] - want[i][2]) > 2)
+                ok = false;
+        }
+        const char* reason = "ok";
+        if (!ok) {
+            if (got[1][0] == 0 && got[1][1] == 0 && got[1][2] == 0) reason = "quad1_lost";
+            else if (got[2][0] == 0 && got[2][1] == 0 && got[2][2] == 0) reason = "quad2_lost";
+            else if (got[0][0] == 0 && got[0][1] == 0 && got[0][2] == 0) reason = "quad0_lost";
+            else reason = "channel_value_wrong";
+        }
+        out("MODE=%s ITEM=%s RESULT=%s quads=%d got0=%d,%d,%d got1=%d,%d,%d got2=%d,%d,%d"
+            " reason=%s\n", path, item, ok ? "PASS" : "FAIL", quads, got[0][0], got[0][1],
+            got[0][2], got[1][0], got[1][1], got[1][2], got[2][0], got[2][1], got[2][2],
+            reason);
+        if (!ok) {
+            ++failed;
+            ++g_failures;
+        }
+    };
+
+    const float black4[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    auto begin = [&]() {
+        g.context->ClearRenderTargetView(rtv.Get(), black4);
+        g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        g.context->OMSetBlendState(bs_all.Get(), nullptr, 0xffffffff);
+    };
+    auto read_back = [&]() {
+        g.context->Flush();
+        return small_read(path, g.context.Get(), tex.Get(), staging.Get(), kVbSize, 4);
+    };
+
+    // A: one non-indexed draw of 18 vertices, static buffer.
+    {
+        begin();
+        g.context->IASetVertexBuffers(0, 1, vb_static.GetAddressOf(), &stride, &offset);
+        set_color(colors[0][0], colors[0][1], colors[0][2], colors[0][3]);
+        g.context->Draw(18, 0);
+        const SmallRead back = read_back();
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=one_draw_18_static RESULT=FAIL reason=map_read_failed\n", path);
+        } else {
+            // One colour only: all three thirds must carry it, so the second
+            // and third quad are detected by ink, not by their own colour.
+            ++items;
+            bool ok = true;
+            for (int i = 0; i < 3; ++i) {
+                const size_t o = static_cast<size_t>(kVbSize / 2) *
+                                     static_cast<size_t>(back.pitch) +
+                                 static_cast<size_t>(xs[i]) * 4u;
+                if (back.bytes[o + 2] < 200) ok = false;
+            }
+            out("MODE=%s ITEM=one_draw_18_static RESULT=%s reason=%s\n", path,
+                ok ? "PASS" : "FAIL", ok ? "ok" : "some_third_has_no_ink");
+            if (!ok) {
+                ++failed;
+                ++g_failures;
+            }
+        }
+    }
+
+    // B: three non-indexed Draw(6, start) with per-quad colour.
+    {
+        begin();
+        g.context->IASetVertexBuffers(0, 1, vb_static.GetAddressOf(), &stride, &offset);
+        for (int i = 0; i < 3; ++i) {
+            set_color(colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
+            g.context->Draw(6, static_cast<UINT>(i * 6));
+        }
+        const SmallRead back = read_back();
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=three_draws_start_vertex RESULT=FAIL reason=map_read_failed\n",
+                path);
+        } else {
+            report_case("three_draws_start_vertex", back, 3);
+        }
+    }
+
+    // C: one non-indexed draw of 12 vertices straight out of a dynamic buffer.
+    {
+        begin();
+        if (!upload_dynamic()) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=one_draw_12_dynamic RESULT=FAIL reason=map_write_failed\n", path);
+        } else {
+            g.context->IASetVertexBuffers(0, 1, vb_dyn.GetAddressOf(), &stride, &offset);
+            set_color(colors[0][0], colors[0][1], colors[0][2], colors[0][3]);
+            g.context->Draw(12, 0);
+            const SmallRead back = read_back();
+            if (!back.ok) {
+                ++failed;
+                ++g_failures;
+                out("MODE=%s ITEM=one_draw_12_dynamic RESULT=FAIL reason=map_read_failed\n",
+                    path);
+            } else {
+                ++items;
+                bool ok = true;
+                for (int i = 0; i < 2; ++i) {
+                    const size_t o = static_cast<size_t>(kVbSize / 2) *
+                                         static_cast<size_t>(back.pitch) +
+                                     static_cast<size_t>(xs[i]) * 4u;
+                    if (back.bytes[o + 2] < 200) ok = false;
+                }
+                out("MODE=%s ITEM=one_draw_12_dynamic RESULT=%s reason=%s\n", path,
+                    ok ? "PASS" : "FAIL", ok ? "ok" : "second_quad_has_no_ink");
+                if (!ok) {
+                    ++failed;
+                    ++g_failures;
+                }
+            }
+        }
+    }
+
+    // D: three non-indexed draws with a blend state change (mask F -> 7)
+    // between them, which is the D2D rhythm seen in the UMD trace.
+    {
+        begin();
+        g.context->IASetVertexBuffers(0, 1, vb_static.GetAddressOf(), &stride, &offset);
+        for (int i = 0; i < 3; ++i) {
+            g.context->OMSetBlendState(i % 2 ? bs_rgb.Get() : bs_all.Get(), nullptr,
+                                       0xffffffff);
+            set_color(colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
+            g.context->Draw(6, static_cast<UINT>(i * 6));
+        }
+        const SmallRead back = read_back();
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=three_draws_blend_change RESULT=FAIL reason=map_read_failed\n",
+                path);
+        } else {
+            report_case("three_draws_blend_change", back, 3);
+        }
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
+    return failed ? 1 : 0;
+}
+
 int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "a8-upload") return run_a8_upload(warp, debug_layer);
     if (mode == "rt-to-srv") return run_rt_to_srv(warp, debug_layer);
@@ -16110,6 +16433,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "srv-offset") return run_srv_offset(warp, debug_layer);
     if (mode == "cb-offset") return run_cb_offset(warp, debug_layer);
     if (mode == "rt-mask") return run_rt_mask(warp, debug_layer);
+    if (mode == "quad-many") return run_quad_many(warp, debug_layer);
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
     if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
@@ -16390,6 +16714,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("cb-offset");
             } else if (value == L"rt-mask") {
                 modes.push_back("rt-mask");
+            } else if (value == L"quad-many") {
+                modes.push_back("quad-many");
             } else {
                 out("invalid --mode=%s\n", utf8(value.c_str()).c_str());
                 usage();
