@@ -2139,6 +2139,25 @@ int run_first_text(bool warp, bool debug_layer) {
     out("MODE=%s CASE=first_text stage=begin flush=%d split=%d clear=%d\n", path,
         flush ? 1 : 0, split ? 1 : 0, clear ? 1 : 0);
 
+    // D2D_FIRST_WARM=1 draws the same text into a scratch target first, then
+    // measures a second, fresh target. Tells "the first glyph draw of a process
+    // is lost" apart from "this atlas/target never gets the glyphs".
+    if (getenv("D2D_FIRST_WARM") != nullptr) {
+        Target w;
+        if (target_create(path, g, warp, w)) {
+            ComPtr<ID2D1SolidColorBrush> wb;
+            w.rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &wb);
+            w.rt->BeginDraw();
+            w.rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            if (wb) w.rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(),
+                                         wb.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            const HRESULT whr = w.rt->EndDraw();
+            out("MODE=%s CASE=first_text stage=warm_draw hr=0x%08lx
+", path,
+                static_cast<unsigned long>(whr));
+        }
+    }
+
     HRESULT first = S_OK;
     if (split) {
         t.rt->BeginDraw();
