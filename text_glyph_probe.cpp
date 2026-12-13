@@ -3683,6 +3683,17 @@ const char* kFirstInstVsSource =
     "    o.col = float4(miss, miss, miss, 1.0);\n"
     "    return o; }\n";
 
+const char* kFirstInstXonlyVsSource =
+    "struct VSIn { float2 pos : POSITION; };\n"
+    "struct VSInst { uint4 flags : INSTANCE; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
+    "VSOut main(VSIn i, VSInst s, uint iid : SV_InstanceID) {\n"
+    "    VSOut o; float band = (float)iid;\n"
+    "    float cx = -1.0 + 2.0 * (band + 0.5) / 7.0;\n"
+    "    o.pos = float4(i.pos.x / 7.0 + cx, i.pos.y, 0.0, 1.0);\n"
+    "    float miss = (s.flags.x == 0xDEADBEE0u) ? 0.0 : 1.0;\n"
+    "    o.col = float4(miss, miss, miss, 1.0); return o; }\n";
+
 const char* kFirstInstVertexVsSource =
     "struct VSIn { float2 pos : POSITION; uint4 flags : COLOR0; };\n"
     "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
@@ -3712,6 +3723,7 @@ int run_first_instanced(bool warp, bool debug_layer) {
     const bool flush_after_map = getenv("D2D_FIRST_INST_FLUSH") != nullptr;
     const bool no_overwrite = getenv("D2D_FIRST_INST_NOOVERWRITE") != nullptr;
     const bool twice = getenv("D2D_FIRST_INST_TWICE") != nullptr;
+    const bool xonly = getenv("D2D_FIRST_INST_XONLY") != nullptr;
     const UINT instances = vertex_mode ? 1u : 7u;
 
     Gpu g;
@@ -3728,8 +3740,9 @@ int run_first_instanced(bool warp, bool debug_layer) {
 
     const char* used = nullptr;
     const char* vs_src = black_control ? kFirstInstBlackVsSource
-                                       : (vertex_mode ? kFirstInstVertexVsSource
-                                                      : kFirstInstVsSource);
+                                       : (xonly ? kFirstInstXonlyVsSource
+                                                : (vertex_mode ? kFirstInstVertexVsSource
+                                                               : kFirstInstVsSource));
     ComPtr<ID3DBlob> vsb;
     ComPtr<ID3DBlob> psb;
     HRESULT hr = a8_compile(path, "fi_vs", vs_src, "vs_4_0", "vs_4_0", &vsb, &used);
