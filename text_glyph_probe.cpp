@@ -2152,8 +2152,7 @@ int run_first_text(bool warp, bool debug_layer) {
             if (wb) w.rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(),
                                          wb.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
             const HRESULT whr = w.rt->EndDraw();
-            out("MODE=%s CASE=first_text stage=warm_draw hr=0x%08lx
-", path,
+            out("MODE=%s CASE=first_text stage=warm_draw hr=0x%08lx\n", path,
                 static_cast<unsigned long>(whr));
         }
     }
