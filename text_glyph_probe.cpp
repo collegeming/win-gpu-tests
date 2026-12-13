@@ -1802,6 +1802,78 @@ int run_d2d_batch(bool warp, bool debug_layer) {
         },
         {{"text_before_fill", reg_text}, {"fill_a", reg_a}});
 
+    // Layering cases (2026-12-14): fill and glyphs in one batch fail while
+    // glyphs alone pass, so the remaining text loss is either visibility of the
+    // A8 glyph atlas upload after the fill draw, or per-vertex/layout state.
+    // Flush or a batch boundary between the two draws separates those: if the
+    // text recovers, the fill draw hides the atlas upload from the batch.
+    case_run(
+        "fill_then_text_flush",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->Flush();
+            rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black,
+                               D2D1_DRAW_TEXT_OPTIONS_NONE);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=fill_then_text_flush stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"text_after_fill", reg_text}});
+
+    case_run(
+        "fill_then_text_enddraw",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            hr = rt->EndDraw();
+            const HRESULT first = hr;
+            rt->BeginDraw();
+            rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black,
+                               D2D1_DRAW_TEXT_OPTIONS_NONE);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=fill_then_text_enddraw stage=end_draw first=0x%08lx"
+                " second=0x%08lx\n", path, static_cast<unsigned long>(first),
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"text_after_fill", reg_text}});
+
+    // Text alone, but preceded by a Flush in the same batch: separates "the
+    // preceding fill hides the atlas upload" from "a Flush before the text draw
+    // changes when the text batch is submitted".
+    case_run(
+        "text_alone_flush_before",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->Flush();
+            rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black,
+                               D2D1_DRAW_TEXT_OPTIONS_NONE);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=text_alone_flush_before stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"text_alone", reg_text}});
+
+    // Negative control for the three cases above: same shape, no Flush and no
+    // batch boundary. Must keep failing, otherwise the extra cases changed the
+    // behaviour under test rather than isolating it.
+    case_run(
+        "fill_then_text_nocontrol",
+        [&](ID2D1RenderTarget* rt, ID2D1SolidColorBrush* black) {
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(8.0f, 8.0f, 72.0f, 72.0f), black);
+            rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black,
+                               D2D1_DRAW_TEXT_OPTIONS_NONE);
+            hr = rt->EndDraw();
+            out("MODE=%s CASE=fill_then_text_nocontrol stage=end_draw hr=0x%08lx\n", path,
+                static_cast<unsigned long>(hr));
+        },
+        {{"fill_a", reg_a}, {"text_after_fill", reg_text}});
+
     // Cases 6-9: how the loss scales with the number of primitives in one
     // batch. Two fills lost the second; three fills lost the second but kept
     // the third. Four and five fills separate "every second primitive of a
