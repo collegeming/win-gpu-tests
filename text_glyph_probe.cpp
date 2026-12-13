@@ -2133,6 +2133,49 @@ int run_first_text(bool warp, bool debug_layer) {
         return 2;
     }
 
+    // D2D_FIRST_TWICE=1: two text batches on the same target, read back after
+    // each. The first batch is the failing shape; if the second one draws, the
+    // atlas/target recovered without any new target being created, and both
+    // draws can be diffed in the UMD state log.
+    if (getenv("D2D_FIRST_TWICE") != nullptr) {
+        auto read_region = [&](const char* item) {
+            g.context->CopyResource(t.staging.Get(), t.tex.Get());
+            g.context->Flush();
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (FAILED(g.context->Map(t.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                ++g_failures;
+                out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed
+", path, item);
+                return;
+            }
+            const uint8_t* base = static_cast<const uint8_t*>(m.pData);
+            const int pitch = static_cast<int>(m.RowPitch);
+            print_ink_item(path, item, " region=220,4,508,124",
+                           analyze(base, pitch, kWidth, kHeight, RECT{220, 4, 508, 124}));
+            g.context->Unmap(t.staging.Get(), 0);
+        };
+        t.rt->BeginDraw();
+        t.rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+        t.rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black.Get(),
+                             D2D1_DRAW_TEXT_OPTIONS_NONE);
+        HRESULT h1 = t.rt->EndDraw();
+        out("MODE=%s CASE=first_text stage=batch1 hr=0x%08lx
+", path,
+            static_cast<unsigned long>(h1));
+        read_region("text_first_batch");
+        t.rt->BeginDraw();
+        t.rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black.Get(),
+                             D2D1_DRAW_TEXT_OPTIONS_NONE);
+        HRESULT h2 = t.rt->EndDraw();
+        out("MODE=%s CASE=first_text stage=batch2 hr=0x%08lx
+", path,
+            static_cast<unsigned long>(h2));
+        read_region("text_second_batch");
+        out("MODE=%s SUMMARY items=2 failed=%d
+", path, 0);
+        return 0;
+    }
+
     const bool flush = getenv("D2D_FIRST_FLUSH") != nullptr;
     const bool split = getenv("D2D_FIRST_SPLIT") != nullptr;
     const bool clear = getenv("D2D_FIRST_NO_CLEAR") == nullptr;
