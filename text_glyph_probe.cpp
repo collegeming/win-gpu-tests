@@ -3669,7 +3669,7 @@ const char* kFirstInstVsSource =
     "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
     "VSOut main(VSIn i, VSInst s) {\n"
     "    VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
-    "    float miss = (s.x == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
+    "    float miss = (s.flags.x == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
     "    o.col = float4(miss, miss, miss, 1.0);\n"
     "    return o; }\n";
 
@@ -3681,6 +3681,12 @@ const char* kFirstInstVertexVsSource =
     "    float miss = (i.flags.x == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
     "    o.col = float4(miss, miss, miss, 1.0);\n"
     "    return o; }\n";
+
+const char* kFirstInstBlackVsSource =
+    "struct VSIn { float2 pos : POSITION; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
+    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    o.col = float4(0.0, 0.0, 0.0, 1.0); return o; }\n";
 
 const char* kFirstInstPsSource =
     "float4 main(float4 p : SV_POSITION, float4 c : COLOR0) : SV_Target { return c; }\n";
@@ -3702,9 +3708,11 @@ int run_first_instanced(bool warp, bool debug_layer) {
     const char* used = nullptr;
     ComPtr<ID3DBlob> vsb;
     ComPtr<ID3DBlob> psb;
-    HRESULT hr = a8_compile(path, "fi_vs",
-                            vertex_mode ? kFirstInstVertexVsSource : kFirstInstVsSource,
-                            "vs_4_0", "vs_4_0", &vsb, &used);
+    const bool black_control = getenv("D2D_FIRST_INST_BLACK") != nullptr;
+    const char* vs_src = black_control ? kFirstInstBlackVsSource
+                                       : (vertex_mode ? kFirstInstVertexVsSource
+                                                      : kFirstInstVsSource);
+    HRESULT hr = a8_compile(path, "fi_vs", vs_src, "vs_4_0", "vs_4_0", &vsb, &used);
     if (SUCCEEDED(hr)) {
         hr = a8_compile(path, "fi_ps", kFirstInstPsSource, "ps_4_0", "ps_4_0", &psb, &used);
     }
