@@ -3655,33 +3655,264 @@ const char* kUploadPsAlphaA =
     "    return float4(0.0, 0.0, 0.0, s.a);\n"
     "}\n";
 
-// atlas-in-batch: the first use of a freshly created texture while a batch is
-// already open. D2D's glyph path creates/uploads the A8 atlas inside the batch
-// that samples it; this mode reproduces exactly that shape with plain D3D11:
-//   tex_before_pass        both textures exist before the pass      (control)
-//   tex_mid_pass           the second texture is created + given initial data
-//                          after the first draw, then sampled    (suspect)
-//   tex_mid_pass_prefetch  same, plus context->Flush() right after the create
-// Two black quads: the left one always samples a pre-existing texture, the
-// right one samples the texture created mid-pass. A right quad with 0 ink is
-// the reproduction.
+// first-instanced: the first draw of a process is an instanced draw whose
+// per-instance attribute is uploaded through Map(WRITE_DISCARD) right before the
+// draw -- the shape D2D uses for a glyph run (DrawIndexedInstanced, count=6,
+// instances=N, four per-instance integer attributes). The sentinel decides the
+// pixel: delivered instance data paints black, missing data leaves the cleared
+// white target untouched.
+//   D2D_FIRST_INST_VERTEX=1 -> first draw is the same quad with a per-vertex
+//                              attribute instead of a per-instance one (control)
+const char* kFirstInstVsSource =
+    "struct VSIn { float2 pos : POSITION; };\n"
+    "struct VSInst { uint4 flags : INSTANCE; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
+    "VSOut main(VSIn i, VSInst s) {\n"
+    "    VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    float miss = (s.x == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
+    "    o.col = float4(miss, miss, miss, 1.0);\n"
+    "    return o; }\n";
+
+const char* kFirstInstVertexVsSource =
+    "struct VSIn { float2 pos : POSITION; uint4 flags : COLOR0; };\n"
+    "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
+    "VSOut main(VSIn i) {\n"
+    "    VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
+    "    float miss = (i.flags.x == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
+    "    o.col = float4(miss, miss, miss, 1.0);\n"
+    "    return o; }\n";
+
+const char* kFirstInstPsSource =
+    "float4 main(float4 p : SV_POSITION, float4 c : COLOR0) : SV_Target { return c; }\n";
+
+int run_first_instanced(bool warp, bool debug_layer) {
+    const char* path = "first-instanced";
+    const int kSize = 256;
+    const bool vertex_mode = getenv("D2D_FIRST_INST_VERTEX") != nullptr;
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+    out("MODE=%s CASE=%s stage=begin mode=%s\n", path, "first_draw",
+        vertex_mode ? "per_vertex" : "per_instance");
+
+    const char* used = nullptr;
+    ComPtr<ID3DBlob> vsb;
+    ComPtr<ID3DBlob> psb;
+    HRESULT hr = a8_compile(path, "fi_vs",
+                            vertex_mode ? kFirstInstVertexVsSource : kFirstInstVsSource,
+                            "vs_4_0", "vs_4_0", &vsb, &used);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "fi_ps", kFirstInstPsSource, "ps_4_0", "ps_4_0", &psb, &used);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    hr = g.device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr,
+                                      &vs);
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr,
+                                         &ps);
+    }
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=shader_create_failed\n", path);
+        return 2;
+    }
+
+    // Unit quad in ndc, six vertices, plus the index buffer.
+    const float quad[6][2] = {{-1.0f, -1.0f}, {0.0f, 1.0f}, {-1.0f, 1.0f},
+                              {-1.0f, -1.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = vertex_mode ? sizeof(float) * 2u * 6u + 16u * 6u
+                               : sizeof(quad);
+    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    std::vector<uint8_t> vb_bytes(bd.ByteWidth, 0);
+    if (vertex_mode) {
+        for (int i = 0; i < 6; ++i) {
+            float* p = reinterpret_cast<float*>(vb_bytes.data() + i * 24);
+            p[0] = quad[i][0];
+            p[1] = quad[i][1];
+            uint32_t* f = reinterpret_cast<uint32_t*>(vb_bytes.data() + i * 24 + 8);
+            f[0] = 0xDEADBEEFu;
+        }
+    } else {
+        memcpy(vb_bytes.data(), quad, sizeof(quad));
+    }
+    D3D11_SUBRESOURCE_DATA binit{};
+    binit.pSysMem = vb_bytes.data();
+    ComPtr<ID3D11Buffer> vb;
+    hr = g.device->CreateBuffer(&bd, &binit, &vb);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=vb_create_failed\n", path);
+        return 2;
+    }
+    const uint16_t indices[6] = {0, 1, 2, 3, 4, 5};
+    D3D11_BUFFER_DESC id{};
+    id.ByteWidth = sizeof(indices);
+    id.Usage = D3D11_USAGE_IMMUTABLE;
+    id.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA iinit{};
+    iinit.pSysMem = indices;
+    ComPtr<ID3D11Buffer> ib;
+    hr = g.device->CreateBuffer(&id, &iinit, &ib);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=ib_create_failed\n", path);
+        return 2;
+    }
+
+    // Dynamic instance buffer, filled through Map(WRITE_DISCARD) right before
+    // the draw exactly as D2D's batch buffer is.
+    D3D11_BUFFER_DESC ibd{};
+    ibd.ByteWidth = 16;
+    ibd.Usage = D3D11_USAGE_DYNAMIC;
+    ibd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    ibd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ComPtr<ID3D11Buffer> inst;
+    hr = g.device->CreateBuffer(&ibd, nullptr, &inst);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=inst_create_failed\n", path);
+        return 2;
+    }
+
+    D3D11_INPUT_ELEMENT_DESC elems[2];
+    UINT nelems = 1;
+    elems[0] = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    if (vertex_mode) {
+        elems[1] = {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, 8,
+                    D3D11_INPUT_PER_VERTEX_DATA, 0};
+    } else {
+        elems[1] = {"INSTANCE", 0, DXGI_FORMAT_R32G32B32A32_UINT, 1, 0,
+                    D3D11_INPUT_PER_INSTANCE_DATA, 1};
+    }
+    nelems = 2;
+    ComPtr<ID3D11InputLayout> layout;
+    hr = g.device->CreateInputLayout(elems, nelems, vsb->GetBufferPointer(),
+                                     vsb->GetBufferSize(), &layout);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=layout_create_failed\n", path);
+        return 2;
+    }
+
+    ComPtr<ID3D11Texture2D> target;
+    ComPtr<ID3D11Texture2D> staging;
+    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSize,
+                       D3D11_BIND_RENDER_TARGET, target, staging)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rtv_create_failed\n", path);
+        return 2;
+    }
+    ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
+    g.context->OMSetRenderTargets(1, rtvs, nullptr);
+    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(kSize),
+                            static_cast<float>(kSize), 0.0f, 1.0f};
+    g.context->RSSetViewports(1, &vp);
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    g.context->ClearRenderTargetView(rtv.Get(), white);
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(ps.Get(), nullptr, 0);
+
+    ComPtr<ID3D11Buffer> inst_bound;
+    if (!vertex_mode) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        hr = g.context->Map(inst.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+        if (FAILED(hr)) {
+            ++g_failures;
+            out("MODE=%s RESULT=FAIL reason=inst_map_failed\n", path);
+            return 2;
+        }
+        uint32_t* dst = static_cast<uint32_t*>(m.pData);
+        dst[0] = 0xDEADBEEFu;
+        dst[1] = dst[2] = dst[3] = 0;
+        g.context->Unmap(inst.Get(), 0);
+        out("MODE=%s CASE=first_draw stage=inst_mapped\n", path);
+        inst_bound = inst;
+    }
+    ID3D11Buffer* vbs[2] = {vb.Get(), inst_bound.Get()};
+    const UINT strides[2] = {vertex_mode ? 24u : 8u, 16u};
+    const UINT offsets[2] = {0, 0};
+    g.context->IASetVertexBuffers(0, vertex_mode ? 1u : 2u, vbs, strides, offsets);
+    out("MODE=%s CASE=first_draw stage=draw\n", path);
+    g.context->DrawIndexedInstanced(6, vertex_mode ? 1u : 7u, 0, 0, 0);
+
+    const SmallRead back = small_read(path, g.context.Get(), target.Get(), staging.Get(), kSize,
+                                      4);
+    if (!back.ok) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=map_read_failed\n", path);
+        return 2;
+    }
+    dump_ppm("first_instanced", back.bytes.data(), back.pitch, kSize, kSize);
+    const int before = g_failures;
+    print_ink_item(path, vertex_mode ? "first_draw_vertex" : "first_draw_instance",
+                   vertex_mode ? " mode=per_vertex" : " mode=per_instance",
+                   analyze(back.bytes.data(), back.pitch, kSize, kSize, RECT{0, 0, kSize, kSize}));
+    const int failed = g_failures - before;
+    out("MODE=%s SUMMARY items=1 failed=%d\n", path, failed);
+    return failed ? 2 : 0;
+}
+
+// atlas-in-batch: the first use of a resource created/updated while a batch is
+// already open. D2D's glyph path keeps the coverage bits in a uint buffer (t0)
+// and the LUT/atlas in a 2D texture (t1); both are filled per glyph run, and a
+// draw that samples them can come before the fill is visible. This mode
+// reproduces the shape with plain D3D11 and a sentinel: the shaded output is
+// black only when the sampled value equals the sentinel, so a missing resource
+// (which fetches 0) shows as white and is caught instead of passing as black.
+//   <kind>_before_pass        resources exist before the pass          (control)
+//   <kind>_mid_pass           second resource created after the first draw
+//   <kind>_mid_pass_prefetch  same + context->Flush() after the create
+//   buf_mid_pass_update       second buffer pre-created, UpdateSubresource mid-pass
 const char* kAtlasBatchVsSource =
     "struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; };\n"
     "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f); o.uv = i.uv;\n"
     "    return o; }\n";
 
-const char* kAtlasBatchPsSource =
+const char* kAtlasBatchPsTexSource =
     "Texture2D t0 : register(t0);\n"
     "SamplerState s0 : register(s0);\n"
     "float4 main(float4 p : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {\n"
-    "    return float4(t0.Sample(s0, uv).rgb, 1.0f);\n"
+    "    float s = t0.Sample(s0, uv).r;\n"
+    "    float miss = step(0.02, abs(s - 0.25098));\n"
+    "    return float4(miss, miss, miss, 1.0);\n"
     "}\n";
 
-static bool atlas_make_black_texture(const char* path, ID3D11Device* dev, const char* label,
-                                     int size, ComPtr<ID3D11Texture2D>& tex,
-                                     ComPtr<ID3D11ShaderResourceView>& srv) {
-    std::vector<uint8_t> px(static_cast<size_t>(size) * static_cast<size_t>(size) * 4u, 0);
+const char* kAtlasBatchPsBufSource =
+    "Buffer<uint> b0 : register(t0);\n"
+    "float4 main(float4 p : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {\n"
+    "    uint idx = (uint)(uv.x * 63.0);\n"
+    "    uint v = b0.Load(idx);\n"
+    "    float miss = (v == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
+    "    return float4(miss, miss, miss, 1.0);\n"
+    "}\n";
+
+static bool atlas_make_sentinel_texture(const char* path, ID3D11Device* dev, const char* label,
+                                        int size, ComPtr<ID3D11Texture2D>& tex,
+                                        ComPtr<ID3D11ShaderResourceView>& srv) {
+    std::vector<uint8_t> px(static_cast<size_t>(size) * static_cast<size_t>(size) * 4u, 64);
     for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
     D3D11_TEXTURE2D_DESC d{};
     d.Width = static_cast<UINT>(size);
@@ -3696,11 +3927,38 @@ static bool atlas_make_black_texture(const char* path, ID3D11Device* dev, const 
     init.pSysMem = px.data();
     init.SysMemPitch = static_cast<UINT>(size * 4);
     const HRESULT hr = dev->CreateTexture2D(&d, &init, &tex);
-    out("MODE=%s stage=create_texture label=%s size=%d initial_data=yes hr=0x%08lx\n", path,
+    out("MODE=%s stage=create_texture label=%s size=%d sentinel=0.25098 hr=0x%08lx\n", path,
         label, size, static_cast<unsigned long>(hr));
     if (FAILED(hr)) return false;
     const HRESULT hrv = dev->CreateShaderResourceView(tex.Get(), nullptr, &srv);
     out("MODE=%s stage=create_srv label=%s hr=0x%08lx\n", path, label,
+        static_cast<unsigned long>(hrv));
+    return SUCCEEDED(hrv);
+}
+
+// initial=true fills the buffer with the sentinel at create time; otherwise it
+// starts zeroed and the caller updates it mid-pass.
+static bool atlas_make_uint_buffer(const char* path, ID3D11Device* dev, const char* label,
+                                   bool initial, ComPtr<ID3D11Buffer>& buf,
+                                   ComPtr<ID3D11ShaderResourceView>& srv) {
+    std::vector<uint32_t> data(64, initial ? 0xDEADBEEFu : 0u);
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = static_cast<UINT>(data.size() * sizeof(uint32_t));
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = data.data();
+    const HRESULT hr = dev->CreateBuffer(&bd, &init, &buf);
+    out("MODE=%s stage=create_buffer label=%s bytes=%u sentinel=%s hr=0x%08lx\n", path, label,
+        bd.ByteWidth, initial ? "yes" : "zeroed", static_cast<unsigned long>(hr));
+    if (FAILED(hr)) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = DXGI_FORMAT_R32_UINT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 0;
+    sd.Buffer.NumElements = static_cast<UINT>(data.size());
+    const HRESULT hrv = dev->CreateShaderResourceView(buf.Get(), &sd, &srv);
+    out("MODE=%s stage=create_buffer_srv label=%s hr=0x%08lx\n", path, label,
         static_cast<unsigned long>(hrv));
     return SUCCEEDED(hrv);
 }
@@ -3719,33 +3977,39 @@ int run_atlas_in_batch(bool warp, bool debug_layer) {
 
     const char* used = nullptr;
     ComPtr<ID3DBlob> vsb;
-    ComPtr<ID3DBlob> psb;
-    HRESULT hr = a8_compile(path, "atlas_vs", kAtlasBatchVsSource, "vs_4_0", "vs_4_0", &vsb, &used);
-    if (FAILED(hr)) {
-        ++g_failures;
-        out("MODE=%s RESULT=FAIL reason=vs_compile_failed\n", path);
-        return 2;
+    ComPtr<ID3DBlob> pstexb;
+    ComPtr<ID3DBlob> psbufb;
+    HRESULT hr = a8_compile(path, "atlas_vs", kAtlasBatchVsSource, "vs_4_0", "vs_4_0", &vsb,
+                            &used);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "atlas_ps_tex", kAtlasBatchPsTexSource, "ps_4_0", "ps_4_0",
+                        &pstexb, &used);
     }
-    hr = a8_compile(path, "atlas_ps", kAtlasBatchPsSource, "ps_4_0", "ps_4_0", &psb, &used);
+    if (SUCCEEDED(hr)) {
+        hr = a8_compile(path, "atlas_ps_buf", kAtlasBatchPsBufSource, "ps_4_0", "ps_4_0",
+                        &psbufb, &used);
+    }
     if (FAILED(hr)) {
         ++g_failures;
-        out("MODE=%s RESULT=FAIL reason=ps_compile_failed\n", path);
+        out("MODE=%s RESULT=FAIL reason=shader_compile_failed\n", path);
         return 2;
     }
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11PixelShader> ps_tex;
+    ComPtr<ID3D11PixelShader> ps_buf;
     hr = g.device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr,
                                       &vs);
-    if (FAILED(hr)) {
-        ++g_failures;
-        out("MODE=%s RESULT=FAIL reason=vs_create_failed\n", path);
-        return 2;
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(pstexb->GetBufferPointer(), pstexb->GetBufferSize(),
+                                         nullptr, &ps_tex);
     }
-    hr = g.device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr,
-                                     &ps);
+    if (SUCCEEDED(hr)) {
+        hr = g.device->CreatePixelShader(psbufb->GetBufferPointer(), psbufb->GetBufferSize(),
+                                         nullptr, &ps_buf);
+    }
     if (FAILED(hr)) {
         ++g_failures;
-        out("MODE=%s RESULT=FAIL reason=ps_create_failed\n", path);
+        out("MODE=%s RESULT=FAIL reason=shader_create_failed\n", path);
         return 2;
     }
     const D3D11_INPUT_ELEMENT_DESC elems[2] = {
@@ -3761,7 +4025,6 @@ int run_atlas_in_batch(bool warp, bool debug_layer) {
         return 2;
     }
 
-    // Two quads: left covers ndc x[-1,0], right x[0,1]; uv 0..1 each.
     struct V { float x, y, u, v; };
     const V verts[12] = {
         {-1.0f, -1.0f, 0.0f, 1.0f}, {-1.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 1.0f, 0.0f},
@@ -3799,24 +4062,38 @@ int run_atlas_in_batch(bool warp, bool debug_layer) {
     const UINT offset = 0;
     int items = 0;
     int failed = 0;
-    auto run_case = [&](const char* name, bool create_second_before_pass, bool prefetch) {
+    // mode: 0 = both before pass, 1 = second created mid-pass, 2 = create+Flush,
+    //       3 = second buffer pre-created zeroed then UpdateSubresource mid-pass
+    auto run_case = [&](const char* name, bool is_buffer, int mode) {
         ComPtr<ID3D11Texture2D> tex_a;
         ComPtr<ID3D11ShaderResourceView> srv_a;
         ComPtr<ID3D11Texture2D> tex_b;
         ComPtr<ID3D11ShaderResourceView> srv_b;
-        if (!atlas_make_black_texture(path, g.device.Get(), "tex_a", kTexSize, tex_a, srv_a)) {
+        ComPtr<ID3D11Buffer> buf_a;
+        ComPtr<ID3D11Buffer> buf_b;
+        ComPtr<ID3D11ShaderResourceView> bsrv_a;
+        ComPtr<ID3D11ShaderResourceView> bsrv_b;
+        const bool ok_a = is_buffer
+            ? atlas_make_uint_buffer(path, g.device.Get(), "buf_a", true, buf_a, bsrv_a)
+            : atlas_make_sentinel_texture(path, g.device.Get(), "tex_a", kTexSize, tex_a, srv_a);
+        if (!ok_a) {
             ++failed;
             ++g_failures;
-            out("MODE=%s CASE=%s RESULT=FAIL reason=tex_a_create_failed\n", path, name);
+            out("MODE=%s CASE=%s RESULT=FAIL reason=res_a_create_failed\n", path, name);
             return;
         }
-        if (create_second_before_pass &&
-            !atlas_make_black_texture(path, g.device.Get(), "tex_b_pre", kTexSize, tex_b,
-                                      srv_b)) {
-            ++failed;
-            ++g_failures;
-            out("MODE=%s CASE=%s RESULT=FAIL reason=tex_b_pre_create_failed\n", path, name);
-            return;
+        if (mode == 0 || mode == 3) {
+            const bool ok_b = is_buffer
+                ? atlas_make_uint_buffer(path, g.device.Get(), "buf_b_pre", mode == 0,
+                                         buf_b, bsrv_b)
+                : atlas_make_sentinel_texture(path, g.device.Get(), "tex_b_pre", kTexSize,
+                                              tex_b, srv_b);
+            if (!ok_b) {
+                ++failed;
+                ++g_failures;
+                out("MODE=%s CASE=%s RESULT=FAIL reason=res_b_pre_create_failed\n", path, name);
+                return;
+            }
         }
 
         ComPtr<ID3D11Texture2D> target;
@@ -3836,7 +4113,6 @@ int run_atlas_in_batch(bool warp, bool debug_layer) {
             out("MODE=%s CASE=%s RESULT=FAIL reason=rtv_create_failed\n", path, name);
             return;
         }
-
         ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
         g.context->OMSetRenderTargets(1, rtvs, nullptr);
         const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(kSize),
@@ -3846,32 +4122,43 @@ int run_atlas_in_batch(bool warp, bool debug_layer) {
         g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
         g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g.context->VSSetShader(vs.Get(), nullptr, 0);
-        g.context->PSSetShader(ps.Get(), nullptr, 0);
+        g.context->PSSetShader(is_buffer ? ps_buf.Get() : ps_tex.Get(), nullptr, 0);
         g.context->PSSetSamplers(0, 1, sampler.GetAddressOf());
         const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         g.context->ClearRenderTargetView(rtv.Get(), white);
 
-        out("MODE=%s CASE=%s stage=draw_left\n", path, name);
-        ID3D11ShaderResourceView* srvs_a[1] = {srv_a.Get()};
+        out("MODE=%s CASE=%s kind=%s mode=%d stage=draw_left\n", path, name,
+            is_buffer ? "buffer" : "texture", mode);
+        ID3D11ShaderResourceView* srvs_a[1] = {is_buffer ? bsrv_a.Get() : srv_a.Get()};
         g.context->PSSetShaderResources(0, 1, srvs_a);
         g.context->Draw(6, 0);
 
-        if (!create_second_before_pass) {
-            out("MODE=%s CASE=%s stage=create_mid_batch\n", path, name);
-            if (!atlas_make_black_texture(path, g.device.Get(), "tex_b_mid", kTexSize, tex_b,
-                                          srv_b)) {
-                ++failed;
-                ++g_failures;
-                out("MODE=%s CASE=%s RESULT=FAIL reason=tex_b_mid_create_failed\n", path, name);
-                return;
+        if (mode != 0) {
+            out("MODE=%s CASE=%s stage=fill_mid_batch\n", path, name);
+            if (mode == 3) {
+                std::vector<uint32_t> data(64, 0xDEADBEEFu);
+                g.context->UpdateSubresource(buf_b.Get(), 0, nullptr, data.data(), 0, 0);
+            } else {
+                const bool ok_b = is_buffer
+                    ? atlas_make_uint_buffer(path, g.device.Get(), "buf_b_mid", true,
+                                             buf_b, bsrv_b)
+                    : atlas_make_sentinel_texture(path, g.device.Get(), "tex_b_mid", kTexSize,
+                                                  tex_b, srv_b);
+                if (!ok_b) {
+                    ++failed;
+                    ++g_failures;
+                    out("MODE=%s CASE=%s RESULT=FAIL reason=res_b_mid_create_failed\n", path,
+                        name);
+                    return;
+                }
             }
-            if (prefetch) {
-                out("MODE=%s CASE=%s stage=flush_after_create\n", path, name);
+            if (mode == 2) {
+                out("MODE=%s CASE=%s stage=flush_after_fill\n", path, name);
                 g.context->Flush();
             }
         }
         out("MODE=%s CASE=%s stage=draw_right\n", path, name);
-        ID3D11ShaderResourceView* srvs_b[1] = {srv_b.Get()};
+        ID3D11ShaderResourceView* srvs_b[1] = {is_buffer ? bsrv_b.Get() : srv_b.Get()};
         g.context->PSSetShaderResources(0, 1, srvs_b);
         g.context->Draw(6, 6);
 
@@ -3888,27 +4175,30 @@ int run_atlas_in_batch(bool warp, bool debug_layer) {
                                         RECT{0, 0, kSize / 2, kSize});
         const PixelStats right = analyze(back.bytes.data(), back.pitch, kSize, kSize,
                                          RECT{kSize / 2, 0, kSize, kSize});
-        char extra[128];
-        _snprintf_s(extra, sizeof(extra), _TRUNCATE, " case=%s region=0,0,%d,%d", name,
-                    kSize / 2, kSize);
-        print_ink_item(path, "left_pre_texture", extra, left);
+        char extra[160];
+        _snprintf_s(extra, sizeof(extra), _TRUNCATE, " case=%s kind=%s mode=%d region=0,0,%d,%d",
+                    name, is_buffer ? "buffer" : "texture", mode, kSize / 2, kSize);
+        print_ink_item(path, "left_pre_resource", extra, left);
         ++items;
-        _snprintf_s(extra, sizeof(extra), _TRUNCATE, " case=%s region=%d,0,%d,%d", name,
-                    kSize / 2, kSize, kSize);
+        _snprintf_s(extra, sizeof(extra), _TRUNCATE,
+                    " case=%s kind=%s mode=%d region=%d,0,%d,%d", name,
+                    is_buffer ? "buffer" : "texture", mode, kSize / 2, kSize, kSize);
         const unsigned long long before = g_failures;
-        print_ink_item(path, "right_new_texture", extra, right);
+        print_ink_item(path, "right_new_resource", extra, right);
         ++items;
         if (g_failures != before) ++failed;
     };
 
-    run_case("tex_before_pass", true, false);
-    run_case("tex_mid_pass", false, false);
-    run_case("tex_mid_pass_prefetch", false, true);
+    run_case("tex_before_pass", false, 0);
+    run_case("tex_mid_pass", false, 1);
+    run_case("tex_mid_pass_prefetch", false, 2);
+    run_case("buf_before_pass", true, 0);
+    run_case("buf_mid_pass", true, 1);
+    run_case("buf_mid_pass_update", true, 3);
 
     out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
-
 // Mode 5: does UpdateSubresource into an 8-bit texture land, and does the value
 // reach a shader through the default SRV in both output shapes?
 int run_a8_upload(bool warp, bool debug_layer) {
@@ -18537,6 +18827,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
     if (mode == "first-text") return run_first_text(warp, debug_layer);
     if (mode == "atlas-in-batch") return run_atlas_in_batch(warp, debug_layer);
+    if (mode == "first-instanced") return run_first_instanced(warp, debug_layer);
     if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
     if (mode == "dwrite-offscreen") return run_dwrite_offscreen(warp, debug_layer);
@@ -18726,6 +19017,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("first-text");
             } else if (value == L"atlas-in-batch") {
                 modes.push_back("atlas-in-batch");
+            } else if (value == L"first-instanced") {
+                modes.push_back("first-instanced");
             } else if (value == L"inst-rect") {
                 modes.push_back("inst-rect");
             } else if (value == L"dwrite-offscreen") {
