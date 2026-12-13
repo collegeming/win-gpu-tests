@@ -3781,13 +3781,22 @@ int run_first_instanced(bool warp, bool debug_layer) {
 
     // Dynamic instance buffer, filled through Map(WRITE_DISCARD) right before
     // the draw exactly as D2D's batch buffer is.
+    // D2D_FIRST_INST_STATIC=1 uploads the per-instance data at create time
+    // (immutable) instead of Map(WRITE_DISCARD) right before the draw. If the
+    // static variant passes, the lost data is the dynamic upload path, not the
+    // per-instance fetch itself.
+    const bool static_inst = getenv("D2D_FIRST_INST_STATIC") != nullptr;
     D3D11_BUFFER_DESC ibd{};
-    ibd.ByteWidth = 16;
-    ibd.Usage = D3D11_USAGE_DYNAMIC;
+    ibd.ByteWidth = 16 * (vertex_mode ? 1u : 7u);
+    ibd.Usage = static_inst ? D3D11_USAGE_IMMUTABLE : D3D11_USAGE_DYNAMIC;
     ibd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    ibd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ibd.CPUAccessFlags = static_inst ? 0u : D3D11_CPU_ACCESS_WRITE;
+    std::vector<uint32_t> inst_data(4u * (vertex_mode ? 1u : 7u), 0u);
+    for (size_t k = 0; k < inst_data.size(); k += 4) inst_data[k] = 0xDEADBEEFu;
+    D3D11_SUBRESOURCE_DATA iinst{};
+    iinst.pSysMem = inst_data.data();
     ComPtr<ID3D11Buffer> inst;
-    hr = g.device->CreateBuffer(&ibd, nullptr, &inst);
+    hr = g.device->CreateBuffer(&ibd, static_inst ? &iinst : nullptr, &inst);
     if (FAILED(hr)) {
         ++g_failures;
         out("MODE=%s RESULT=FAIL reason=inst_create_failed\n", path);
@@ -3855,7 +3864,7 @@ int run_first_instanced(bool warp, bool debug_layer) {
     g.context->RSSetState(rs_state.Get());
 
     ComPtr<ID3D11Buffer> inst_bound;
-    if (!vertex_mode) {
+    if (!vertex_mode && !static_inst) {
         D3D11_MAPPED_SUBRESOURCE m{};
         hr = g.context->Map(inst.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
         if (FAILED(hr)) {
@@ -3868,6 +3877,8 @@ int run_first_instanced(bool warp, bool debug_layer) {
         dst[1] = dst[2] = dst[3] = 0;
         g.context->Unmap(inst.Get(), 0);
         out("MODE=%s CASE=first_draw stage=inst_mapped\n", path);
+        inst_bound = inst;
+    } else if (!vertex_mode) {
         inst_bound = inst;
     }
     ID3D11Buffer* vbs[2] = {vb.Get(), inst_bound.Get()};
