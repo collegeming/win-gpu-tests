@@ -3656,20 +3656,30 @@ const char* kUploadPsAlphaA =
     "}\n";
 
 // first-instanced: the first draw of a process is an instanced draw whose
-// per-instance attribute is uploaded through Map(WRITE_DISCARD) right before the
+// per-instance attribute arrives through Map(WRITE_DISCARD) right before the
 // draw -- the shape D2D uses for a glyph run (DrawIndexedInstanced, count=6,
-// instances=N, four per-instance integer attributes). The sentinel decides the
-// pixel: delivered instance data paints black, missing data leaves the cleared
-// white target untouched.
-//   D2D_FIRST_INST_VERTEX=1 -> first draw is the same quad with a per-vertex
-//                              attribute instead of a per-instance one (control)
+// instances=N, per-instance integer attributes). Seven instances each cover a
+// 1/7 vertical band, and instance i carries (0xDEADBEE0+i, i), so the shader
+// only paints band i black when it reads that instance's own pair: zero data
+// leaves the cleared white target, and a shifted/stale read paints the wrong
+// band or nothing. Per-band ink therefore shows exactly which instances
+// arrived.
+//   D2D_FIRST_INST_VERTEX=1        per-vertex attribute, 1 instance (band 0)
+//   D2D_FIRST_INST_BLACK=1         VS ignores the attribute (pipeline control)
+//   D2D_FIRST_INST_STATIC=1        immutable instance buffer with the same data
+//   D2D_FIRST_INST_FLUSH=1         extra context->Flush() between Unmap and Draw
+//   D2D_FIRST_INST_NOOVERWRITE=1   DEFAULT buffer + Map(WRITE_NO_OVERWRITE)
+//   D2D_FIRST_INST_TWICE=1         two Map(WRITE_DISCARD) draws, one per target
 const char* kFirstInstVsSource =
     "struct VSIn { float2 pos : POSITION; };\n"
     "struct VSInst { uint4 flags : INSTANCE; };\n"
     "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
     "VSOut main(VSIn i, VSInst s) {\n"
-    "    VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
-    "    float miss = (s.flags.x == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
+    "    VSOut o;\n"
+    "    float band = (float)s.flags.y;\n"
+    "    float cx = -1.0 + 2.0 * (band + 0.5) / 7.0;\n"
+    "    o.pos = float4(i.pos.x / 7.0 + cx, i.pos.y, 0.0, 1.0);\n"
+    "    float miss = (s.flags.x == (0xDEADBEE0u + s.flags.y)) ? 0.0 : 1.0;\n"
     "    o.col = float4(miss, miss, miss, 1.0);\n"
     "    return o; }\n";
 
@@ -3677,8 +3687,10 @@ const char* kFirstInstVertexVsSource =
     "struct VSIn { float2 pos : POSITION; uint4 flags : COLOR0; };\n"
     "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
     "VSOut main(VSIn i) {\n"
-    "    VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f);\n"
-    "    float miss = (i.flags.x == 0xDEADBEEFu) ? 0.0 : 1.0;\n"
+    "    VSOut o;\n"
+    "    float cx = -1.0 + 1.0 / 7.0;\n"
+    "    o.pos = float4(i.pos.x / 7.0 + cx, i.pos.y, 0.0, 1.0);\n"
+    "    float miss = (i.flags.x == 0xDEADBEE0u) ? 0.0 : 1.0;\n"
     "    o.col = float4(miss, miss, miss, 1.0);\n"
     "    return o; }\n";
 
@@ -3695,6 +3707,13 @@ int run_first_instanced(bool warp, bool debug_layer) {
     const char* path = "first-instanced";
     const int kSize = 256;
     const bool vertex_mode = getenv("D2D_FIRST_INST_VERTEX") != nullptr;
+    const bool black_control = getenv("D2D_FIRST_INST_BLACK") != nullptr;
+    const bool static_inst = getenv("D2D_FIRST_INST_STATIC") != nullptr;
+    const bool flush_after_map = getenv("D2D_FIRST_INST_FLUSH") != nullptr;
+    const bool no_overwrite = getenv("D2D_FIRST_INST_NOOVERWRITE") != nullptr;
+    const bool twice = getenv("D2D_FIRST_INST_TWICE") != nullptr;
+    const UINT instances = vertex_mode ? 1u : 7u;
+
     Gpu g;
     if (!gpu_create(path, warp, debug_layer, g)) {
         ++g_failures;
@@ -3702,16 +3721,17 @@ int run_first_instanced(bool warp, bool debug_layer) {
         return 2;
     }
     gpu_adapter(path, g.device.Get());
-    out("MODE=%s CASE=%s stage=begin mode=%s\n", path, "first_draw",
-        vertex_mode ? "per_vertex" : "per_instance");
+    out("MODE=%s CASE=first_draw stage=begin vertex=%d black=%d static=%d flush=%d"
+        " nooverwrite=%d twice=%d instances=%u\n", path, vertex_mode ? 1 : 0,
+        black_control ? 1 : 0, static_inst ? 1 : 0, flush_after_map ? 1 : 0,
+        no_overwrite ? 1 : 0, twice ? 1 : 0, instances);
 
     const char* used = nullptr;
-    ComPtr<ID3DBlob> vsb;
-    ComPtr<ID3DBlob> psb;
-    const bool black_control = getenv("D2D_FIRST_INST_BLACK") != nullptr;
     const char* vs_src = black_control ? kFirstInstBlackVsSource
                                        : (vertex_mode ? kFirstInstVertexVsSource
                                                       : kFirstInstVsSource);
+    ComPtr<ID3DBlob> vsb;
+    ComPtr<ID3DBlob> psb;
     HRESULT hr = a8_compile(path, "fi_vs", vs_src, "vs_4_0", "vs_4_0", &vsb, &used);
     if (SUCCEEDED(hr)) {
         hr = a8_compile(path, "fi_ps", kFirstInstPsSource, "ps_4_0", "ps_4_0", &psb, &used);
@@ -3735,12 +3755,10 @@ int run_first_instanced(bool warp, bool debug_layer) {
         return 2;
     }
 
-    // Unit quad in ndc, six vertices, plus the index buffer.
     const float quad[6][2] = {{-1.0f, -1.0f}, {0.0f, 1.0f}, {-1.0f, 1.0f},
                               {-1.0f, -1.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
     D3D11_BUFFER_DESC bd{};
-    bd.ByteWidth = vertex_mode ? sizeof(float) * 2u * 6u + 16u * 6u
-                               : sizeof(quad);
+    bd.ByteWidth = vertex_mode ? 24u * 6u : sizeof(quad);
     bd.Usage = D3D11_USAGE_IMMUTABLE;
     bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     std::vector<uint8_t> vb_bytes(bd.ByteWidth, 0);
@@ -3750,7 +3768,7 @@ int run_first_instanced(bool warp, bool debug_layer) {
             p[0] = quad[i][0];
             p[1] = quad[i][1];
             uint32_t* f = reinterpret_cast<uint32_t*>(vb_bytes.data() + i * 24 + 8);
-            f[0] = 0xDEADBEEFu;
+            f[0] = 0xDEADBEE0u;
         }
     } else {
         memcpy(vb_bytes.data(), quad, sizeof(quad));
@@ -3779,24 +3797,23 @@ int run_first_instanced(bool warp, bool debug_layer) {
         return 2;
     }
 
-    // Dynamic instance buffer, filled through Map(WRITE_DISCARD) right before
-    // the draw exactly as D2D's batch buffer is.
-    // D2D_FIRST_INST_STATIC=1 uploads the per-instance data at create time
-    // (immutable) instead of Map(WRITE_DISCARD) right before the draw. If the
-    // static variant passes, the lost data is the dynamic upload path, not the
-    // per-instance fetch itself.
-    const bool static_inst = getenv("D2D_FIRST_INST_STATIC") != nullptr;
+    std::vector<uint32_t> inst_data(4u * instances, 0u);
+    for (UINT k = 0; k < instances; ++k) {
+        inst_data[4u * k + 0] = 0xDEADBEE0u + k;
+        inst_data[4u * k + 1] = k;
+    }
+    const bool immutable_inst = static_inst || vertex_mode;
     D3D11_BUFFER_DESC ibd{};
-    ibd.ByteWidth = 16 * (vertex_mode ? 1u : 7u);
-    ibd.Usage = static_inst ? D3D11_USAGE_IMMUTABLE : D3D11_USAGE_DYNAMIC;
+    ibd.ByteWidth = static_cast<UINT>(inst_data.size() * sizeof(uint32_t));
+    ibd.Usage = immutable_inst ? D3D11_USAGE_IMMUTABLE
+                               : (no_overwrite ? D3D11_USAGE_DEFAULT : D3D11_USAGE_DYNAMIC);
     ibd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    ibd.CPUAccessFlags = static_inst ? 0u : D3D11_CPU_ACCESS_WRITE;
-    std::vector<uint32_t> inst_data(4u * (vertex_mode ? 1u : 7u), 0u);
-    for (size_t k = 0; k < inst_data.size(); k += 4) inst_data[k] = 0xDEADBEEFu;
+    ibd.CPUAccessFlags = (immutable_inst || no_overwrite) ? 0u : D3D11_CPU_ACCESS_WRITE;
     D3D11_SUBRESOURCE_DATA iinst{};
     iinst.pSysMem = inst_data.data();
     ComPtr<ID3D11Buffer> inst;
-    hr = g.device->CreateBuffer(&ibd, static_inst ? &iinst : nullptr, &inst);
+    hr = g.device->CreateBuffer(&ibd, (immutable_inst || no_overwrite) ? &iinst : nullptr,
+                                &inst);
     if (FAILED(hr)) {
         ++g_failures;
         out("MODE=%s RESULT=FAIL reason=inst_create_failed\n", path);
@@ -3804,7 +3821,6 @@ int run_first_instanced(bool warp, bool debug_layer) {
     }
 
     D3D11_INPUT_ELEMENT_DESC elems[2];
-    UINT nelems = 1;
     elems[0] = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
     if (vertex_mode) {
         elems[1] = {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, 8,
@@ -3813,43 +3829,15 @@ int run_first_instanced(bool warp, bool debug_layer) {
         elems[1] = {"INSTANCE", 0, DXGI_FORMAT_R32G32B32A32_UINT, 1, 0,
                     D3D11_INPUT_PER_INSTANCE_DATA, 1};
     }
-    nelems = 2;
     ComPtr<ID3D11InputLayout> layout;
-    hr = g.device->CreateInputLayout(elems, nelems, vsb->GetBufferPointer(),
-                                     vsb->GetBufferSize(), &layout);
+    hr = g.device->CreateInputLayout(elems, 2, vsb->GetBufferPointer(), vsb->GetBufferSize(),
+                                     &layout);
     if (FAILED(hr)) {
         ++g_failures;
         out("MODE=%s RESULT=FAIL reason=layout_create_failed\n", path);
         return 2;
     }
 
-    ComPtr<ID3D11Texture2D> target;
-    ComPtr<ID3D11Texture2D> staging;
-    if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSize,
-                       D3D11_BIND_RENDER_TARGET, target, staging)) {
-        ++g_failures;
-        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
-        return 2;
-    }
-    ComPtr<ID3D11RenderTargetView> rtv;
-    hr = g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
-    if (FAILED(hr)) {
-        ++g_failures;
-        out("MODE=%s RESULT=FAIL reason=rtv_create_failed\n", path);
-        return 2;
-    }
-    ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
-    g.context->OMSetRenderTargets(1, rtvs, nullptr);
-    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(kSize),
-                            static_cast<float>(kSize), 0.0f, 1.0f};
-    g.context->RSSetViewports(1, &vp);
-    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    g.context->ClearRenderTargetView(rtv.Get(), white);
-    g.context->IASetInputLayout(layout.Get());
-    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
-    g.context->VSSetShader(vs.Get(), nullptr, 0);
-    g.context->PSSetShader(ps.Get(), nullptr, 0);
     D3D11_RASTERIZER_DESC rs{};
     rs.FillMode = D3D11_FILL_SOLID;
     rs.CullMode = D3D11_CULL_NONE;
@@ -3861,47 +3849,117 @@ int run_first_instanced(bool warp, bool debug_layer) {
         out("MODE=%s RESULT=FAIL reason=rs_create_failed\n", path);
         return 2;
     }
-    g.context->RSSetState(rs_state.Get());
 
-    ComPtr<ID3D11Buffer> inst_bound;
-    if (!vertex_mode && !static_inst) {
-        D3D11_MAPPED_SUBRESOURCE m{};
-        hr = g.context->Map(inst.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
-        if (FAILED(hr)) {
-            ++g_failures;
-            out("MODE=%s RESULT=FAIL reason=inst_map_failed\n", path);
-            return 2;
-        }
-        uint32_t* dst = static_cast<uint32_t*>(m.pData);
-        dst[0] = 0xDEADBEEFu;
-        dst[1] = dst[2] = dst[3] = 0;
-        g.context->Unmap(inst.Get(), 0);
-        out("MODE=%s CASE=first_draw stage=inst_mapped\n", path);
-        inst_bound = inst;
-    } else if (!vertex_mode) {
-        inst_bound = inst;
-    }
-    ID3D11Buffer* vbs[2] = {vb.Get(), inst_bound.Get()};
-    const UINT strides[2] = {vertex_mode ? 24u : 8u, 16u};
-    const UINT offsets[2] = {0, 0};
-    g.context->IASetVertexBuffers(0, vertex_mode ? 1u : 2u, vbs, strides, offsets);
-    out("MODE=%s CASE=first_draw stage=draw\n", path);
-    g.context->DrawIndexedInstanced(6, vertex_mode ? 1u : 7u, 0, 0, 0);
-
-    const SmallRead back = small_read(path, g.context.Get(), target.Get(), staging.Get(), kSize,
-                                      4);
-    if (!back.ok) {
+    struct TargetPair {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11Texture2D> staging;
+        ComPtr<ID3D11RenderTargetView> rtv;
+    };
+    auto make_target = [&](TargetPair& tp) {
+        if (!small_texture(path, g.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSize,
+                           D3D11_BIND_RENDER_TARGET, tp.tex, tp.staging))
+            return false;
+        return SUCCEEDED(g.device->CreateRenderTargetView(tp.tex.Get(), nullptr, &tp.rtv));
+    };
+    TargetPair t1;
+    TargetPair t2;
+    if (!make_target(t1) || (twice && !make_target(t2))) {
         ++g_failures;
-        out("MODE=%s RESULT=FAIL reason=map_read_failed\n", path);
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
         return 2;
     }
-    dump_ppm("first_instanced", back.bytes.data(), back.pitch, kSize, kSize);
-    const int before = g_failures;
-    print_ink_item(path, vertex_mode ? "first_draw_vertex" : "first_draw_instance",
-                   vertex_mode ? " mode=per_vertex" : " mode=per_instance",
-                   analyze(back.bytes.data(), back.pitch, kSize, kSize, RECT{0, 0, kSize, kSize}));
-    const int failed = g_failures - before;
-    out("MODE=%s SUMMARY items=1 failed=%d\n", path, failed);
+
+    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(kSize),
+                            static_cast<float>(kSize), 0.0f, 1.0f};
+    const UINT stride_vb = vertex_mode ? 24u : 8u;
+    const UINT stride_inst = 16u;
+    const UINT offsets[2] = {0, 0};
+    auto set_pipeline = [&]() {
+        g.context->IASetInputLayout(layout.Get());
+        g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        g.context->RSSetViewports(1, &vp);
+        g.context->RSSetState(rs_state.Get());
+        g.context->VSSetShader(vs.Get(), nullptr, 0);
+        g.context->PSSetShader(ps.Get(), nullptr, 0);
+        ID3D11Buffer* vbs[2] = {vb.Get(), vertex_mode ? nullptr : inst.Get()};
+        const UINT strides[2] = {stride_vb, stride_inst};
+        g.context->IASetVertexBuffers(0, vertex_mode ? 1u : 2u, vbs, strides, offsets);
+    };
+
+    int items = 0;
+    int failed = 0;
+    // Draws the bands into `tp` after `map_kind` (0 none, 1 discard, 2 no-overwrite)
+    auto draw_into = [&](TargetPair& tp, int map_kind, const char* tag) {
+        ID3D11RenderTargetView* rtvs[1] = {tp.rtv.Get()};
+        g.context->OMSetRenderTargets(1, rtvs, nullptr);
+        const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        g.context->ClearRenderTargetView(tp.rtv.Get(), white);
+        set_pipeline();
+        if (!immutable_inst) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const D3D11_MAP kind = map_kind == 2 ? D3D11_MAP_WRITE_NO_OVERWRITE
+                                                 : D3D11_MAP_WRITE_DISCARD;
+            hr = g.context->Map(inst.Get(), 0, kind, 0, &m);
+            if (FAILED(hr)) {
+                ++failed;
+                ++g_failures;
+                out("MODE=%s ITEM=%s_map RESULT=FAIL reason=map_failed hr=0x%08lx\n", path,
+                    tag, static_cast<unsigned long>(hr));
+                return;
+            }
+            memcpy(m.pData, inst_data.data(), inst_data.size() * sizeof(uint32_t));
+            g.context->Unmap(inst.Get(), 0);
+            out("MODE=%s CASE=%s stage=mapped kind=%s\n", path, tag,
+                map_kind == 2 ? "no_overwrite" : "discard");
+            if (flush_after_map) {
+                out("MODE=%s CASE=%s stage=flush_after_map\n", path, tag);
+                g.context->Flush();
+            }
+        }
+        out("MODE=%s CASE=%s stage=draw\n", path, tag);
+        g.context->DrawIndexedInstanced(6, instances, 0, 0, 0);
+    };
+
+    auto report = [&](TargetPair& tp, const char* tag) {
+        const SmallRead back = small_read(path, g.context.Get(), tp.tex.Get(), tp.staging.Get(),
+                                          kSize, 4);
+        if (!back.ok) {
+            ++failed;
+            ++g_failures;
+            out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, tag);
+            return;
+        }
+        dump_ppm(tag, back.bytes.data(), back.pitch, kSize, kSize);
+        unsigned long long total_dark = 0;
+        for (int b = 0; b < 7; ++b) {
+            const int x0 = (kSize * b) / 7;
+            const int x1 = (kSize * (b + 1)) / 7;
+            const PixelStats s = analyze(back.bytes.data(), back.pitch, kSize, kSize,
+                                         RECT{x0, 0, x1, kSize});
+            total_dark += s.dark;
+            char name[64];
+            _snprintf_s(name, sizeof(name), _TRUNCATE, "%s_band%d", tag, b);
+            char extra[96];
+            _snprintf_s(extra, sizeof(extra), _TRUNCATE, " region=%d,0,%d,%d", x0, x1, kSize);
+            print_ink_item(path, name, extra, s);
+            ++items;
+        }
+        out("MODE=%s ITEM=%s_total dark_pixel_count=%llu of=%d\n", path, tag, total_dark,
+            kSize * kSize);
+    };
+
+    if (twice) {
+        draw_into(t1, 1, "first");
+        draw_into(t2, 1, "second");
+        report(t1, "first");
+        report(t2, "second");
+    } else {
+        draw_into(t1, no_overwrite ? 2 : (immutable_inst ? 0 : 1), "first");
+        report(t1, "first");
+    }
+
+    out("MODE=%s SUMMARY items=%d failed=%d\n", path, items, failed);
     return failed ? 2 : 0;
 }
 
