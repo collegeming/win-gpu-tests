@@ -2090,6 +2090,88 @@ int run_d2d_batch(bool warp, bool debug_layer) {
     return failed ? 2 : 0;
 }
 
+// First-glyph-batch probe: one text draw in a fresh process, no fill anywhere.
+// The d2d-batch cases show the first text batch of a process failing while every
+// later text batch passes, so ordering/flush cases there cannot separate the
+// causes. A single text draw isolates whether the very first glyph-atlas upload
+// in a process is visible to the draw that samples it.
+//   D2D_FIRST_FLUSH=1     -> rt->Flush() between Clear and the text draw
+//   D2D_FIRST_SPLIT=1     -> EndDraw() after the Clear, text in a second batch
+//   D2D_FIRST_NO_CLEAR=1  -> skip the Clear
+int run_first_text(bool warp, bool debug_layer) {
+    const char* path = "first-text";
+    Gpu g;
+    if (!gpu_create(path, warp, debug_layer, g)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=gpu_create_failed\n", path);
+        return 2;
+    }
+    gpu_adapter(path, g.device.Get());
+
+    ComPtr<IDWriteTextLayout> layout;
+    HRESULT hr = g.dwrite->CreateTextLayout(kText, kTextLen, g.format.Get(),
+                                            512.0f - 224.0f, 112.0f, &layout);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s stage=dwrite_create_layout hr=0x%08lx RESULT=FAIL\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    Target t;
+    if (!target_create(path, g, warp, t)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=target_create_failed\n", path);
+        return 2;
+    }
+    ComPtr<ID2D1SolidColorBrush> black;
+    hr = t.rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &black);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=solid_brush_failed hr=0x%08lx\n", path,
+            static_cast<unsigned long>(hr));
+        return 2;
+    }
+
+    const bool flush = getenv("D2D_FIRST_FLUSH") != nullptr;
+    const bool split = getenv("D2D_FIRST_SPLIT") != nullptr;
+    const bool clear = getenv("D2D_FIRST_NO_CLEAR") == nullptr;
+    out("MODE=%s CASE=first_text stage=begin flush=%d split=%d clear=%d\n", path,
+        flush ? 1 : 0, split ? 1 : 0, clear ? 1 : 0);
+
+    HRESULT first = S_OK;
+    if (split) {
+        t.rt->BeginDraw();
+        if (clear) t.rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+        first = t.rt->EndDraw();
+    }
+    t.rt->BeginDraw();
+    if (!split && clear) t.rt->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    if (flush) t.rt->Flush();
+    t.rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black.Get(),
+                         D2D1_DRAW_TEXT_OPTIONS_NONE);
+    hr = t.rt->EndDraw();
+    out("MODE=%s CASE=first_text stage=end_draw first_hr=0x%08lx hr=0x%08lx\n", path,
+        static_cast<unsigned long>(first), static_cast<unsigned long>(hr));
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (!target_map(path, g, t, mapped)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=map_read_failed\n", path);
+        return 2;
+    }
+    const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
+    const int pitch = static_cast<int>(mapped.RowPitch);
+    dump_ppm("first_text", base, pitch, kWidth, kHeight);
+    const int before = g_failures;
+    print_ink_item(path, "first_text", " region=220,4,508,124",
+                   analyze(base, pitch, kWidth, kHeight, RECT{220, 4, 508, 124}));
+    const int failed = g_failures - before;
+    g.context->Unmap(t.staging.Get(), 0);
+    out("MODE=%s SUMMARY items=1 failed=%d\n", path, failed);
+    return failed ? 2 : 0;
+}
+
 // Instanced-rect probe: the batch shape D2D uses for per-primitive AA (one unit
 // quad, one rect per instance, one DrawIndexedInstanced per batch) with no D2D
 // involved at all. If this reproduces the d2d-batch loss, the defect is in the
@@ -18142,6 +18224,7 @@ int run_mode(const std::string& mode, bool warp, bool debug_layer) {
     if (mode == "attr12") return run_attr12(warp, debug_layer);
     if (mode == "vb-append") return run_vb_append(warp, debug_layer);
     if (mode == "d2d-batch") return run_d2d_batch(warp, debug_layer);
+    if (mode == "first-text") return run_first_text(warp, debug_layer);
     if (mode == "inst-rect") return run_inst_rect(warp, debug_layer);
     if (mode == "d2d-primitives") return run_d2d_primitives(warp, debug_layer);
     if (mode == "dwrite-offscreen") return run_dwrite_offscreen(warp, debug_layer);
@@ -18327,6 +18410,8 @@ int wmain(int argc, wchar_t** argv) {
                 modes.push_back("d2d-primitives");
             } else if (value == L"d2d-batch") {
                 modes.push_back("d2d-batch");
+            } else if (value == L"first-text") {
+                modes.push_back("first-text");
             } else if (value == L"inst-rect") {
                 modes.push_back("inst-rect");
             } else if (value == L"dwrite-offscreen") {
