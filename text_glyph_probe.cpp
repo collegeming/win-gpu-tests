@@ -2144,8 +2144,7 @@ int run_first_text(bool warp, bool debug_layer) {
             D3D11_MAPPED_SUBRESOURCE m{};
             if (FAILED(g.context->Map(t.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
                 ++g_failures;
-                out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed
-", path, item);
+                out("MODE=%s ITEM=%s RESULT=FAIL reason=map_read_failed\n", path, item);
                 return;
             }
             const uint8_t* base = static_cast<const uint8_t*>(m.pData);
@@ -2159,20 +2158,17 @@ int run_first_text(bool warp, bool debug_layer) {
         t.rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black.Get(),
                              D2D1_DRAW_TEXT_OPTIONS_NONE);
         HRESULT h1 = t.rt->EndDraw();
-        out("MODE=%s CASE=first_text stage=batch1 hr=0x%08lx
-", path,
+        out("MODE=%s CASE=first_text stage=batch1 hr=0x%08lx\n", path,
             static_cast<unsigned long>(h1));
         read_region("text_first_batch");
         t.rt->BeginDraw();
         t.rt->DrawTextLayout(D2D1::Point2F(224.0f, 8.0f), layout.Get(), black.Get(),
                              D2D1_DRAW_TEXT_OPTIONS_NONE);
         HRESULT h2 = t.rt->EndDraw();
-        out("MODE=%s CASE=first_text stage=batch2 hr=0x%08lx
-", path,
+        out("MODE=%s CASE=first_text stage=batch2 hr=0x%08lx\n", path,
             static_cast<unsigned long>(h2));
         read_region("text_second_batch");
-        out("MODE=%s SUMMARY items=2 failed=%d
-", path, 0);
+        out("MODE=%s SUMMARY items=2 failed=%d\n", path, 0);
         return 0;
     }
 
