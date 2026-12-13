@@ -3626,13 +3626,13 @@ const char* kUploadPsAlphaA =
 // Two black quads: the left one always samples a pre-existing texture, the
 // right one samples the texture created mid-pass. A right quad with 0 ink is
 // the reproduction.
-const char* kAtlasVsSource =
+const char* kAtlasBatchVsSource =
     "struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; };\n"
     "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0f, 1.0f); o.uv = i.uv;\n"
     "    return o; }\n";
 
-const char* kAtlasPsSource =
+const char* kAtlasBatchPsSource =
     "Texture2D t0 : register(t0);\n"
     "SamplerState s0 : register(s0);\n"
     "float4 main(float4 p : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {\n"
@@ -3681,13 +3681,13 @@ int run_atlas_in_batch(bool warp, bool debug_layer) {
     const char* used = nullptr;
     ComPtr<ID3DBlob> vsb;
     ComPtr<ID3DBlob> psb;
-    HRESULT hr = a8_compile(path, "atlas_vs", kAtlasVsSource, "vs_4_0", "vs_4_0", &vsb, &used);
+    HRESULT hr = a8_compile(path, "atlas_vs", kAtlasBatchVsSource, "vs_4_0", "vs_4_0", &vsb, &used);
     if (FAILED(hr)) {
         ++g_failures;
         out("MODE=%s RESULT=FAIL reason=vs_compile_failed\n", path);
         return 2;
     }
-    hr = a8_compile(path, "atlas_ps", kAtlasPsSource, "ps_4_0", "ps_4_0", &psb, &used);
+    hr = a8_compile(path, "atlas_ps", kAtlasBatchPsSource, "ps_4_0", "ps_4_0", &psb, &used);
     if (FAILED(hr)) {
         ++g_failures;
         out("MODE=%s RESULT=FAIL reason=ps_compile_failed\n", path);
