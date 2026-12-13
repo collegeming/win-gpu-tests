@@ -3841,6 +3841,18 @@ int run_first_instanced(bool warp, bool debug_layer) {
     g.context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
     g.context->VSSetShader(vs.Get(), nullptr, 0);
     g.context->PSSetShader(ps.Get(), nullptr, 0);
+    D3D11_RASTERIZER_DESC rs{};
+    rs.FillMode = D3D11_FILL_SOLID;
+    rs.CullMode = D3D11_CULL_NONE;
+    rs.DepthClipEnable = TRUE;
+    ComPtr<ID3D11RasterizerState> rs_state;
+    hr = g.device->CreateRasterizerState(&rs, &rs_state);
+    if (FAILED(hr)) {
+        ++g_failures;
+        out("MODE=%s RESULT=FAIL reason=rs_create_failed\n", path);
+        return 2;
+    }
+    g.context->RSSetState(rs_state.Get());
 
     ComPtr<ID3D11Buffer> inst_bound;
     if (!vertex_mode) {
